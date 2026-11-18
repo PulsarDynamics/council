@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use council_core::{
-    BoardStore, ControlEnvelope, Event, EventEnvelope, CONTROL_CHANNEL,
+    BoardStore, ControlEnvelope, EventEnvelope, CONTROL_CHANNEL,
 };
 use futures::StreamExt;
 use tokio::sync::Mutex;
@@ -27,13 +27,11 @@ mod tools_git;
 mod tools_web;
 
 use bus::AgentBus;
-use control::{handle_control, lookup_provider_with, spawn_providers_watcher, ProvidersState};
+use control::{handle_control, spawn_providers_watcher, ControlContext, ProvidersState};
 use llm::agent_loop::AgentLoop;
 use llm::ProviderRegistry;
 use session::{SessionMap, SessionState};
 use tools::{builtin_tools, filter_tools};
-
-use council_core::Tool as _;
 
 /// Trait alias for anything that can publish an event envelope. The LLM
 /// loop, the control handler, and the tools all use this single definition.
@@ -148,7 +146,6 @@ pub async fn run(config_path: &Path) -> Result<()> {
                     &spec,
                     &state,
                     &sessions,
-                    &loop_runner,
                     publisher.clone(),
                     providers_state.clone(),
                 ).await;
@@ -176,7 +173,6 @@ async fn handle_control_event(
     spec: &council_core::AgentSpec,
     state: &Arc<Mutex<AgentState>>,
     sessions: &Arc<SessionMap>,
-    loop_runner: &Arc<AgentLoop>,
     publisher: Arc<dyn Publisher>,
     providers_state: Arc<ProvidersState>,
 ) {
@@ -187,14 +183,14 @@ async fn handle_control_event(
     };
     let outcome = handle_control(
         env,
-        &spec.name,
-        current_provider,
-        &current_model,
-        &spec.prompt.system,
-        spec.model.temperature,
-        sessions.clone(),
-        publisher.clone(),
-        providers_state.clone(),
+        ControlContext {
+            agent_name: spec.name.clone(),
+            current_provider,
+            current_model,
+            sessions: sessions.clone(),
+            publisher,
+            providers: providers_state,
+        },
     )
     .await;
     match outcome {
@@ -210,13 +206,6 @@ async fn handle_control_event(
                     s.pending_history = Some(o.new_history);
                 })
                 .await;
-            // Re-bind the loop runner's tools to the new provider's
-            // defaults (no-op for now; the loop reads provider through
-            // its captured registry — but we DO need to update that
-            // registry entry to point at the new impl). For the MVP we
-            // re-create the AgentLoop with a new registry and the same
-            // tools so future run_once calls use the new provider.
-            let _ = loop_runner; // placeholder; future use
             info!(agent = %spec.name, "provider swap complete");
         }
         Ok(None) => {
@@ -265,13 +254,25 @@ fn spawn_event_handler(
             ))
             .await;
 
+        let (provider, model) = {
+            let s = state.lock().await;
+            (s.provider.clone(), s.model.clone())
+        };
+
         // Get (or lazily create) the per-session cancel token. Both the
         // loop and the cancel control handler go through the same
         // SessionMap method so they share the same Notify.
         let cancel = sessions_for_cancel.cancel_token(session_id).await;
 
         if let Err(e) = runner
-            .run_once(&env.event, bus.as_ref(), &cancel, &sessions_for_cancel)
+            .run_once_with_provider(
+                &env.event,
+                bus.as_ref(),
+                &cancel,
+                &sessions_for_cancel,
+                provider,
+                model,
+            )
             .await
         {
             warn!(agent = %spec_name, error = %e, "llm loop failed");

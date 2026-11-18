@@ -101,9 +101,11 @@ pub struct CompletionRequest {
 #[derive(Debug, Clone)]
 pub struct CompletionResponse {
     pub content: Option<String>,
+    #[allow(dead_code)]
     pub tool_calls: Vec<ToolCall>,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    #[allow(dead_code)]
     pub stop_reason: StopReason,
 }
 
@@ -169,12 +171,14 @@ pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
 
     /// Wire format this provider speaks.
+    #[allow(dead_code)]
     fn kind(&self) -> ProviderKind;
 
     /// Default model for this provider. The TOML's `model.name` can override.
     fn default_model(&self) -> &str;
 
     /// Default base URL. The TOML/ProviderConfig can override.
+    #[allow(dead_code)]
     fn default_base_url(&self) -> &str;
 
     /// Execute one completion. Returns the normalized response.

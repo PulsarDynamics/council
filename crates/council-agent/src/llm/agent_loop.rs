@@ -1,17 +1,16 @@
 //! The agent's LLM loop. Given an incoming event, build a chat history,
 //! call the provider, and iterate: if the LLM emits content, publish an
 //! `AgentMessage`; if it emits tool calls, run them, publish `ToolCall`
-//! + `ToolResult`, then call the LLM again with the results. End on
+//! and `ToolResult`, then call the LLM again with the results. Ends on
 //! `EndTurn` or after a max-iterations safety stop.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use chrono::Utc;
 use council_core::{
-    AgentSpec, Event, EventEnvelope, EventKind, Tool as ToolTrait, ToolContext,
+    AgentSpec, Event, EventEnvelope, EventKind, Task, Tool as ToolTrait, ToolContext,
 };
 use futures::StreamExt;
 use serde_json::json;
@@ -35,6 +34,7 @@ pub use crate::tools::Publisher as BusPublisher;
 
 pub struct AgentLoop {
     pub spec: AgentSpec,
+    #[allow(dead_code)]
     pub registry: ProviderRegistry,
     pub tools: Vec<Arc<dyn ToolTrait>>,
 }
@@ -69,6 +69,7 @@ impl AgentLoop {
     /// prepended to the trigger, so the LLM sees the seeded context
     /// before the live event for the same session. The slot is
     /// cleared on read (one-shot).
+    #[allow(dead_code)]
     pub async fn run_once<P: BusPublisher + ?Sized>(
         &self,
         trigger: &Event,
@@ -97,6 +98,21 @@ impl AgentLoop {
             config.default_model.clone()
         };
 
+        self.run_once_with_provider(trigger, bus, cancel, sessions, provider, model)
+            .await
+    }
+
+    /// Run one inbound event through the LLM loop using an explicit
+    /// `provider` and `model` (supporting runtime `SwapProvider`).
+    pub async fn run_once_with_provider<P: BusPublisher + ?Sized>(
+        &self,
+        trigger: &Event,
+        bus: &P,
+        cancel: &Notify,
+        sessions: &SessionMap,
+        provider: Arc<dyn LlmProvider>,
+        model: String,
+    ) -> Result<(), LlmError> {
         // Build the initial chat history. If a swap or fork handler
         // queued a seed for this session, splice it in BEFORE the
         // trigger so the LLM has the prior context already on the
@@ -114,7 +130,7 @@ impl AgentLoop {
         }
         messages.push(ChatMessage {
             role: ChatRole::User,
-            content: render_trigger(trigger),
+            content: render_trigger(trigger, self.spec.prompt.template.as_deref()),
             tool_call_id: None,
             tool_calls: None,
         });
@@ -190,11 +206,12 @@ impl AgentLoop {
                             continue;
                         }
                         accumulated.push_str(&delta);
-                        // Fan out as a delta event so the UI can render
-                        // token-by-token.
+                        // Fan out as a delta event on `broadcast` so the UI
+                        // can render token-by-token without triggering
+                        // downstream agents subscribed to `output_channel()`.
                         let _ = bus
                             .publish(&EventEnvelope::new(
-                                &self.output_channel(),
+                                "broadcast",
                                 Event::new(
                                     trigger.session_id,
                                     EventKind::AgentMessageDelta {
@@ -294,7 +311,7 @@ impl AgentLoop {
             if !accumulated.is_empty() {
                 let _ = bus
                     .publish(&EventEnvelope::new(
-                        &self.output_channel(),
+                        self.output_channel(),
                         Event::new(
                             trigger.session_id,
                             EventKind::AgentMessage {
@@ -499,14 +516,49 @@ impl AgentLoop {
 }
 
 /// Build the human-readable "user" message we hand to the LLM at the
-/// start of a turn. For now: just the trigger event, kind-specific.
-fn render_trigger(e: &Event) -> String {
-    match &e.kind {
+/// start of a turn, applying an optional TOML `prompt.template`.
+fn render_trigger(e: &Event, template: Option<&str>) -> String {
+    let rendered = match &e.kind {
         EventKind::UserMessage { content } => content.clone(),
+        EventKind::AgentMessage { agent, content } => format!("[from {agent}]\n{content}"),
         EventKind::SessionCreated { goal } => format!("(Session started. Goal: {goal})"),
         EventKind::System { message } => format!("(System: {message})"),
+        EventKind::TaskCreated { task } => format_task_trigger("task_created", task),
+        EventKind::TaskClaimed { task } => format_task_trigger("task_claimed", task),
+        EventKind::TaskUpdated { task, .. } => format_task_trigger("task_updated", task),
+        EventKind::TaskCompleted { task } => format_task_trigger("task_completed", task),
+        EventKind::TaskFailed { task } => format_task_trigger("task_failed", task),
+        EventKind::TaskCancelled { task } => format_task_trigger("task_cancelled", task),
         other => format!("(Incoming event: {:?})", std::mem::discriminant(other)),
+    };
+    if let Some(tpl) = template.filter(|t| !t.trim().is_empty()) {
+        tpl.replace("{{content}}", &rendered)
+            .replace("{{session_id}}", &e.session_id.to_string())
+    } else {
+        rendered
     }
+}
+
+fn format_task_trigger(event_name: &str, task: &Task) -> String {
+    let mut out = format!(
+        "[{event_name}] id={} title={:?} status={}",
+        task.id,
+        task.title,
+        task.status.as_str()
+    );
+    if let Some(owner) = &task.owner {
+        out.push_str(&format!(" owner={owner}"));
+    }
+    if !task.description.is_empty() {
+        out.push_str(&format!("\ndescription: {}", task.description));
+    }
+    if let Some(output) = &task.output {
+        out.push_str(&format!("\noutput: {output}"));
+    }
+    if let Some(err) = &task.error {
+        out.push_str(&format!("\nerror: {err}"));
+    }
+    out
 }
 
 /// Format a tool's JSON result for the LLM's next-turn input. Truncate

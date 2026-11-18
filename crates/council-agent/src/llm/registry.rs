@@ -10,6 +10,7 @@ use super::providers::{AnthropicProvider, OpenAiChatProvider, OpenAiResponsesPro
 use super::{LlmProvider, ProviderConfig, ProviderKind};
 
 /// Look up which env var holds a given provider's API key.
+#[allow(dead_code)]
 pub fn api_key_env_for(name: &str) -> String {
     format!("COUNCIL_PROVIDER_{}_API_KEY", name.to_uppercase())
 }
@@ -20,6 +21,7 @@ pub fn api_key_env_for(name: &str) -> String {
 /// `COUNCIL_PROVIDER_<NAME>_BASE_URL` / `_MODEL` env vars (the API key is
 /// read from `COUNCIL_PROVIDER_<NAME>_API_KEY` if set, falling back to
 /// `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` for the built-ins).
+#[allow(dead_code)]
 pub fn load_config(name: &str) -> Option<ProviderConfig> {
     let kind = match name {
         "openai" | "openai-chat" => Some(ProviderKind::OpenAiChat),
@@ -76,6 +78,7 @@ pub fn load_config(name: &str) -> Option<ProviderConfig> {
     })
 }
 
+#[allow(dead_code)]
 fn default_base_url(kind: ProviderKind) -> String {
     match kind {
         ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
@@ -86,6 +89,7 @@ fn default_base_url(kind: ProviderKind) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn default_model(kind: ProviderKind) -> String {
     match kind {
         ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => "gpt-4o".into(),
@@ -122,6 +126,7 @@ impl ProviderRegistry {
     /// the custom one wins. The provider's `default_base_url` is used as a
     /// hint; if the loaded `ProviderConfig` differs, the caller should pass
     /// the config separately (we don't change the impl per call).
+    #[allow(dead_code)]
     pub fn register(&mut self, provider: Arc<dyn LlmProvider>) {
         self.providers.insert(provider.name().to_string(), provider);
     }
@@ -132,6 +137,7 @@ impl ProviderRegistry {
     }
 
     /// List all known provider names.
+    #[allow(dead_code)]
     pub fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.providers.keys().cloned().collect();
         v.sort();

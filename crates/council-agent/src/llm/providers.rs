@@ -14,7 +14,7 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -244,7 +244,7 @@ impl LlmProvider for OpenAiChatProvider {
                                         .unwrap_or(0) as u32;
                                     let entry = tool_calls_acc
                                         .entry(index)
-                                        .or_insert_with(|| PartialToolCall::default());
+                                        .or_default();
                                     if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                                         entry.id.push_str(id);
                                     }

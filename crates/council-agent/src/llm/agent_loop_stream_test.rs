@@ -29,19 +29,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Process-wide lock used to serialize tests that mutate
-/// `OPENAI_API_KEY`. (The env-var-touching tests in
-/// `providers_stream_test` use a RAII guard; without this lock, a
-/// drop-guard from one test can race a `set_var` in another.)
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+/// Process-wide async lock used to serialize tests that mutate
+/// `OPENAI_API_KEY`.
+fn env_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Acquire the env lock and recover from poisoning (a panic in one
-/// test while holding the lock shouldn't break siblings).
-fn acquire_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    env_lock().lock().unwrap_or_else(|e| e.into_inner())
+/// Acquire the async env lock.
+async fn acquire_env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    env_lock().lock().await
 }
 
 /// In-memory bus that records every published envelope so the test can
@@ -153,6 +150,9 @@ fn sample_two_delta_stream() -> String {
 
 #[tokio::test]
 async fn agent_loop_emits_deltas_then_final_message_via_stream() {
+    let _env = acquire_env_lock().await;
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+
     // 1. Stand up the mock LLM.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -220,23 +220,30 @@ async fn agent_loop_emits_deltas_then_final_message_via_stream() {
     );
     assert_eq!(llm_count, 1, "expected 1 LlmCall event ({kinds:?})");
 
-    // 7. Concatenate the deltas and assert they spell out the final message.
+    // 7. Deltas must go to `broadcast` (so downstream agents don't wake per token),
+    //    while the final assembled AgentMessage goes to the agent's output channel (`plan`).
     let mut accumulated = String::new();
     for e in &events {
         if let EventKind::AgentMessageDelta { delta, .. } = &e.event.kind {
+            assert_eq!(
+                e.channel, "broadcast",
+                "deltas should publish on broadcast, not output channel"
+            );
             accumulated.push_str(delta);
         }
     }
     assert_eq!(accumulated, "Hello, mock.");
 
-    // 8. The final AgentMessage must equal the concatenated deltas.
-    let final_msg = events
+    // 8. The final AgentMessage must equal the concatenated deltas and land on `plan`.
+    let final_env = events
         .iter()
-        .find_map(|e| match &e.event.kind {
-            EventKind::AgentMessage { content, .. } => Some(content.clone()),
-            _ => None,
-        })
+        .find(|e| matches!(e.event.kind, EventKind::AgentMessage { .. }))
         .expect("a final AgentMessage");
+    assert_eq!(final_env.channel, "plan");
+    let final_msg = match &final_env.event.kind {
+        EventKind::AgentMessage { content, .. } => content.clone(),
+        _ => unreachable!(),
+    };
     assert_eq!(final_msg, "Hello, mock.");
 
     // 9. The LlmCall event should carry the usage the mock returned.
@@ -260,9 +267,8 @@ async fn agent_loop_does_not_emit_message_event_when_response_is_tool_only() {
     // no deltas — just an LlmCall and the tool-call events. With an
     // empty tools list the loop will just record the assistant turn
     // (no tool execution) and EndTurn.
-    let _env = acquire_env_lock();
+    let _env = acquire_env_lock().await;
     std::env::set_var("OPENAI_API_KEY", "sk-test");
-    use super::ToolCall;
     let server = MockServer::start().await;
     let tool_call_body = {
         let chunks = vec![json!({
@@ -359,7 +365,7 @@ async fn agent_loop_aborts_mid_stream_when_cancel_is_signalled() {
     // spends time waiting on the response body. We cancel during
     // that wait and verify the loop exits with a SessionCancelled
     // event (and no final AgentMessage).
-    let _env = acquire_env_lock();
+    let _env = acquire_env_lock().await;
     std::env::set_var("OPENAI_API_KEY", "sk-test");
 
     let server = MockServer::start().await;
@@ -432,7 +438,7 @@ async fn agent_loop_aborts_between_iterations_when_cancel_precedes_run() {
     // Cancel is signalled BEFORE the loop starts; the iteration
     // boundary check should catch it and the loop should exit before
     // any LLM call.
-    let _env = acquire_env_lock();
+    let _env = acquire_env_lock().await;
     std::env::set_var("OPENAI_API_KEY", "sk-test");
 
     let server = MockServer::start().await;
@@ -487,4 +493,129 @@ async fn agent_loop_aborts_between_iterations_when_cancel_precedes_run() {
         .find(|e| matches!(e.event.kind, EventKind::SessionCancelled { .. }));
     assert_eq!(llm_count, 0, "pre-cancelled loop should never call the LLM");
     assert!(cancel_event.is_some(), "expected SessionCancelled");
+}
+
+#[tokio::test]
+async fn agent_loop_renders_agent_message_handoff_and_template() {
+    let _env = acquire_env_lock().await;
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sample_two_delta_stream()),
+        )
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+
+    let mut spec = planner_spec();
+    spec.name = "designer".into();
+    spec.subscribes = vec!["plan".into()];
+    spec.publishes = vec!["spec".into()];
+    spec.prompt.template = Some("Session {{session_id}}\n---\n{{content}}".into());
+
+    let loop_ = AgentLoop::from_spec(spec, registry, vec![]).unwrap();
+    let bus = RecordingBus::new();
+    let sid = uuid::Uuid::new_v4();
+    let trigger = Event::new(
+        sid,
+        EventKind::AgentMessage {
+            agent: "planner".into(),
+            content: "step 1".into(),
+        },
+    );
+    loop_
+        .run_once(&trigger, &bus, &tokio::sync::Notify::new(), &SessionMap::new())
+        .await
+        .expect("handoff loop ok");
+
+    let reqs = server.received_requests().await.expect("requests");
+    assert_eq!(reqs.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).expect("json body");
+    let user_msg = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .expect("user message");
+    let content = user_msg["content"].as_str().unwrap();
+    assert!(
+        content.contains("[from planner]\nstep 1"),
+        "expected agent handoff content, got: {content}"
+    );
+    assert!(
+        content.contains(&format!("Session {sid}")),
+        "expected template substitution, got: {content}"
+    );
+}
+
+#[tokio::test]
+async fn agent_loop_run_once_with_provider_uses_swapped_provider_and_model() {
+    let _env = acquire_env_lock().await;
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+
+    let default_server = MockServer::start().await;
+    let swapped_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sample_two_delta_stream()),
+        )
+        .mount(&swapped_server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(default_server.uri())));
+
+    let spec = planner_spec();
+    let loop_ = AgentLoop::from_spec(spec, registry, vec![]).unwrap();
+    let swapped_provider: Arc<dyn super::LlmProvider> =
+        Arc::new(OpenAiChatProvider::with_base_url(swapped_server.uri()));
+
+    let bus = RecordingBus::new();
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::UserMessage {
+            content: "after swap".into(),
+        },
+    );
+    loop_
+        .run_once_with_provider(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+            swapped_provider,
+            "swapped-model-v2".into(),
+        )
+        .await
+        .expect("swapped provider ok");
+
+    assert_eq!(
+        default_server.received_requests().await.unwrap().len(),
+        0,
+        "default server must not be called after swap"
+    );
+    let swapped_reqs = swapped_server.received_requests().await.unwrap();
+    assert_eq!(swapped_reqs.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&swapped_reqs[0].body).unwrap();
+    assert_eq!(body["model"], "swapped-model-v2");
+
+    let events = bus.events.lock().unwrap().clone();
+    let llm_model = events
+        .iter()
+        .find_map(|e| match &e.event.kind {
+            EventKind::LlmCall { model, .. } => Some(model.clone()),
+            _ => None,
+        })
+        .expect("LlmCall event");
+    assert_eq!(llm_model, "swapped-model-v2");
 }

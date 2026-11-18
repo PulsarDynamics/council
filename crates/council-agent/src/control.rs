@@ -14,20 +14,16 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use council_core::{
     ControlEnvelope, ControlEvent, Event, EventEnvelope, EventKind, ProviderConfig, ProviderKind,
-    SessionId, ToolContext,
+    SessionId,
 };
 use serde_json::json;
 use tokio::time::interval;
 use tracing::{info, warn};
 
 use crate::llm::agent_loop::MAX_ITERATIONS;
-use crate::llm::{
-    providers::{AnthropicProvider, OpenAiChatProvider},
-    ChatMessage, ChatRole, CompletionRequest, LlmError, LlmProvider, StopReason,
-};
+use crate::llm::{ChatMessage, ChatRole, CompletionRequest, LlmError, LlmProvider};
 use crate::session::SessionMap;
 use crate::tools::Publisher;
 
@@ -118,8 +114,6 @@ async fn _replay_from_bus(_session: SessionId) -> Result<Vec<EventEnvelope>> {
 pub struct SwapDeps {
     pub sessions: Arc<SessionMap>,
     pub provider: Arc<dyn LlmProvider>,
-    pub system_prompt: String,
-    pub temperature: f32,
     pub model: String,
     pub publisher: Arc<dyn Publisher>,
     pub session_id: SessionId,
@@ -130,7 +124,6 @@ pub struct SwapDeps {
 /// history (to be loaded into the session state).
 pub async fn perform_swap(
     deps: &SwapDeps,
-    new_provider: Arc<dyn LlmProvider>,
     new_model: String,
     new_provider_name: String,
     reason: Option<String>,
@@ -262,17 +255,20 @@ pub async fn perform_swap(
     Ok(new_history)
 }
 
+/// Runtime dependencies passed to [`handle_control`].
+pub struct ControlContext {
+    pub agent_name: String,
+    pub current_provider: Arc<dyn LlmProvider>,
+    pub current_model: String,
+    pub sessions: Arc<SessionMap>,
+    pub publisher: Arc<dyn Publisher>,
+    pub providers: Arc<ProvidersState>,
+}
+
 /// Process a `ControlEnvelope` arriving on the control channel.
 pub async fn handle_control(
     env: &ControlEnvelope,
-    agent_name: &str,
-    current_provider: Arc<dyn LlmProvider>,
-    current_model: &str,
-    system_prompt: &str,
-    temperature: f32,
-    sessions: Arc<SessionMap>,
-    publisher: Arc<dyn Publisher>,
-    providers: Arc<ProvidersState>,
+    ctx: ControlContext,
 ) -> Result<Option<SwapOutcome>, LlmError> {
     match &env.event {
         ControlEvent::SwapProvider {
@@ -281,29 +277,28 @@ pub async fn handle_control(
             model,
             reason,
         } => {
-            if agent != agent_name {
+            if agent != &ctx.agent_name {
                 return Ok(None);
             }
-            let new_provider = lookup_provider_with(&providers, provider).ok_or_else(|| {
+            let new_provider = lookup_provider_with(&ctx.providers, provider).ok_or_else(|| {
                 LlmError::Config(format!(
                     "swap requested unknown provider {provider:?}; add it in the UI or providers.toml first"
                 ))
             })?;
-            let new_model = model.clone().unwrap_or_else(|| new_provider.default_model().to_string());
-            let session_id = pick_recent_session(&sessions).await;
+            let new_model = model
+                .clone()
+                .unwrap_or_else(|| new_provider.default_model().to_string());
+            let session_id = pick_recent_session(&ctx.sessions).await;
             let deps = SwapDeps {
-                sessions,
-                provider: current_provider,
-                system_prompt: system_prompt.to_string(),
-                temperature,
-                model: current_model.to_string(),
-                publisher,
+                sessions: ctx.sessions,
+                provider: ctx.current_provider,
+                model: ctx.current_model,
+                publisher: ctx.publisher,
                 session_id,
-                agent_name: agent_name.to_string(),
+                agent_name: ctx.agent_name,
             };
             let new_history = perform_swap(
                 &deps,
-                new_provider.clone(),
                 new_model.clone(),
                 provider.clone(),
                 reason.clone(),
@@ -317,12 +312,12 @@ pub async fn handle_control(
             }))
         }
         ControlEvent::ResetSession { agent } => {
-            if agent != agent_name {
+            if agent != &ctx.agent_name {
                 return Ok(None);
             }
-            let session_id = pick_recent_session(&sessions).await;
-            sessions.with_mut(session_id, |s| s.reset()).await;
-            info!(agent = agent_name, "session reset by control event");
+            let session_id = pick_recent_session(&ctx.sessions).await;
+            ctx.sessions.with_mut(session_id, |s| s.reset()).await;
+            info!(agent = %ctx.agent_name, "session reset by control event");
             Ok(None)
         }
         ControlEvent::ProvidersChanged => {
@@ -333,7 +328,7 @@ pub async fn handle_control(
             let path = council_core::default_providers_path();
             let file = council_core::ProvidersFile::load(&path);
             let flat = file.flatten();
-            providers.replace(flat.clone());
+            ctx.providers.replace(flat.clone());
             info!(count = flat.len(), "providers reloaded by control event");
             Ok(None)
         }
@@ -345,11 +340,11 @@ pub async fn handle_control(
             // running for this session, the next caller of
             // `cancel_token()` will get a fresh Notify and the call
             // here is a no-op for that future session.
-            let token = sessions.cancel_token(*session_id).await;
+            let token = ctx.sessions.cancel_token(*session_id).await;
             token.notify_one();
             let reason = reason.as_deref().unwrap_or("user cancelled").to_string();
             info!(
-                agent = agent_name,
+                agent = %ctx.agent_name,
                 session = %session_id,
                 reason = %reason,
                 "cancel signal dispatched"
@@ -358,14 +353,16 @@ pub async fn handle_control(
             // shows the trigger. The loop's own SessionCancelled
             // (published in `publish_cancelled`) is the canonical
             // signal; this is just a breadcrumb.
-            let _ = publisher
+            let _ = ctx
+                .publisher
                 .publish(&EventEnvelope::new(
                     "broadcast",
                     Event::new(
                         *session_id,
                         EventKind::System {
                             message: format!(
-                                "[{agent_name}] cancel requested: {reason}"
+                                "[{}] cancel requested: {reason}",
+                                ctx.agent_name
                             ),
                         },
                     ),

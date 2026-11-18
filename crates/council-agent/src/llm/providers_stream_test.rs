@@ -216,10 +216,7 @@ async fn openai_chat_stream_emits_text_deltas_in_order() {
     assert_eq!(texts, vec!["Hello", ", world"]);
     let done = chunks
         .iter()
-        .find_map(|c| match c {
-            StreamChunk::Done { .. } => Some(c),
-            _ => None,
-        })
+        .find(|c| matches!(c, StreamChunk::Done { .. }))
         .expect("expected a Done chunk");
     match done {
         StreamChunk::Done {
@@ -256,10 +253,7 @@ async fn openai_chat_stream_stitches_tool_call_arguments() {
     let chunks = collect_chunks(provider.stream(make_request())).await;
     let done = chunks
         .iter()
-        .find_map(|c| match c {
-            StreamChunk::Done { .. } => Some(c),
-            _ => None,
-        })
+        .find(|c| matches!(c, StreamChunk::Done { .. }))
         .expect("expected a Done chunk");
     match done {
         StreamChunk::Done {

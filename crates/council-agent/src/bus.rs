@@ -46,6 +46,9 @@ impl AgentBus {
                             return None;
                         }
                     };
+                    if matches!(env.event.kind, council_core::EventKind::AgentMessageDelta { .. }) {
+                        return None;
+                    }
                     if subs.contains(&env.channel) {
                         Some(env)
                     } else {

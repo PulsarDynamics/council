@@ -61,7 +61,9 @@ impl Tool for ReadFileTool {
 
 // ---------------- write_file ----------------
 
-pub struct WriteFileTool;
+pub struct WriteFileTool {
+    pub publisher: Arc<dyn Publisher>,
+}
 
 #[async_trait]
 impl Tool for WriteFileTool {
@@ -98,7 +100,23 @@ impl Tool for WriteFileTool {
         tokio::fs::write(&p, content)
             .await
             .map_err(|e| format!("write_file({path}): {e}"))?;
-        // Best-effort: a real impl would publish a `file_change` event here.
+        let change_kind = if prev.is_none() {
+            council_core::FileChangeKind::Created
+        } else {
+            council_core::FileChangeKind::Modified
+        };
+        let env = EventEnvelope::new(
+            "broadcast",
+            council_core::Event::new(
+                ctx.session_id,
+                EventKind::FileChange {
+                    path: path.to_string(),
+                    kind: change_kind,
+                    diff: None,
+                },
+            ),
+        );
+        let _ = self.publisher.publish(&env).await;
         info!(agent = %ctx.agent_name, path, "write_file");
         let kind = if prev.is_none() { "created" } else { "modified" };
         Ok(json!({ "path": path, "kind": kind, "bytes": content.len() }))
@@ -107,7 +125,9 @@ impl Tool for WriteFileTool {
 
 // ---------------- edit_file ----------------
 
-pub struct EditFileTool;
+pub struct EditFileTool {
+    pub publisher: Arc<dyn Publisher>,
+}
 
 #[async_trait]
 impl Tool for EditFileTool {
@@ -128,7 +148,7 @@ impl Tool for EditFileTool {
             "required": ["path", "old", "new"]
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -157,6 +177,18 @@ impl Tool for EditFileTool {
         tokio::fs::write(path, &updated)
             .await
             .map_err(|e| format!("write {path}: {e}"))?;
+        let env = EventEnvelope::new(
+            "broadcast",
+            council_core::Event::new(
+                ctx.session_id,
+                EventKind::FileChange {
+                    path: path.to_string(),
+                    kind: council_core::FileChangeKind::Modified,
+                    diff: None,
+                },
+            ),
+        );
+        let _ = self.publisher.publish(&env).await;
         Ok(json!({ "path": path, "replacements": 1 }))
     }
 }
@@ -906,38 +938,38 @@ pub fn builtin_tools(
 
     let memory = open_memory().expect("open memory store");
 
-    let mut v: Vec<Arc<dyn Tool>> = Vec::new();
-    v.push(Arc::new(ReadFileTool));
-    v.push(Arc::new(WriteFileTool));
-    v.push(Arc::new(EditFileTool));
-    v.push(Arc::new(ListDirTool));
-    v.push(Arc::new(RunCommandTool));
-    v.push(Arc::new(DelegateToTool {
-        publisher: publisher.clone(),
-        target_channel: "goal".into(),
-    }));
-    v.push(Arc::new(AskUserTool { publisher: publisher.clone() }));
-    v.push(Arc::new(SearchCodeTool));
-    v.push(Arc::new(WebSearchTool::new()));
-    v.push(Arc::new(MemorySetTool(memory.clone())));
-    v.push(Arc::new(MemoryGetTool(memory.clone())));
-    v.push(Arc::new(MemoryDeleteTool(memory.clone())));
-    v.push(Arc::new(MemoryListTool(memory.clone())));
-    v.push(Arc::new(MemorySearchTool(memory)));
-    v.push(Arc::new(GitStatusTool));
-    v.push(Arc::new(GitDiffTool));
-    v.push(Arc::new(GitLogTool));
-    v.push(Arc::new(GitCommitTool));
-    // task board — six writers + two readers
-    v.push(Arc::new(CreateTaskTool { publisher: publisher.clone() }));
-    v.push(Arc::new(ClaimTaskTool { publisher: publisher.clone() }));
-    v.push(Arc::new(UpdateTaskTool { publisher: publisher.clone() }));
-    v.push(Arc::new(CompleteTaskTool { publisher: publisher.clone() }));
-    v.push(Arc::new(FailTaskTool { publisher: publisher.clone() }));
-    v.push(Arc::new(CancelTaskTool { publisher }));
-    v.push(Arc::new(ListTasksTool { store: store.clone() }));
-    v.push(Arc::new(GetTaskTool { store }));
-    v
+    vec![
+        Arc::new(ReadFileTool),
+        Arc::new(WriteFileTool { publisher: publisher.clone() }),
+        Arc::new(EditFileTool { publisher: publisher.clone() }),
+        Arc::new(ListDirTool),
+        Arc::new(RunCommandTool),
+        Arc::new(DelegateToTool {
+            publisher: publisher.clone(),
+            target_channel: "goal".into(),
+        }),
+        Arc::new(AskUserTool { publisher: publisher.clone() }),
+        Arc::new(SearchCodeTool),
+        Arc::new(WebSearchTool::new()),
+        Arc::new(MemorySetTool(memory.clone())),
+        Arc::new(MemoryGetTool(memory.clone())),
+        Arc::new(MemoryDeleteTool(memory.clone())),
+        Arc::new(MemoryListTool(memory.clone())),
+        Arc::new(MemorySearchTool(memory)),
+        Arc::new(GitStatusTool),
+        Arc::new(GitDiffTool),
+        Arc::new(GitLogTool),
+        Arc::new(GitCommitTool),
+        // task board — six writers + two readers
+        Arc::new(CreateTaskTool { publisher: publisher.clone() }),
+        Arc::new(ClaimTaskTool { publisher: publisher.clone() }),
+        Arc::new(UpdateTaskTool { publisher: publisher.clone() }),
+        Arc::new(CompleteTaskTool { publisher: publisher.clone() }),
+        Arc::new(FailTaskTool { publisher: publisher.clone() }),
+        Arc::new(CancelTaskTool { publisher }),
+        Arc::new(ListTasksTool { store: store.clone() }),
+        Arc::new(GetTaskTool { store }),
+    ]
 }
 
 /// Build a filtered list of tools, keeping only those in `allowed`.

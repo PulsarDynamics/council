@@ -11,7 +11,6 @@ use rusqlite::{params, Connection};
 use scraper::{Html, Selector};
 use serde_json::{json, Value};
 use tracing::info;
-use url::Url;
 
 // ---------------- web_search ----------------
 
