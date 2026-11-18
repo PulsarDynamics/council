@@ -235,6 +235,48 @@
 					tag: 'bg-rose-500/15',
 					tagText: 'text-rose-200'
 				};
+			case 'task_created':
+				return {
+					border: 'border-l-indigo-400',
+					bg: 'bg-indigo-950/20',
+					tag: 'bg-indigo-500/15',
+					tagText: 'text-indigo-200'
+				};
+			case 'task_claimed':
+				return {
+					border: 'border-l-sky-400',
+					bg: 'bg-sky-950/20',
+					tag: 'bg-sky-500/15',
+					tagText: 'text-sky-200'
+				};
+			case 'task_updated':
+				return {
+					border: 'border-l-sky-300',
+					bg: 'bg-sky-950/10',
+					tag: 'bg-sky-400/15',
+					tagText: 'text-sky-200'
+				};
+			case 'task_completed':
+				return {
+					border: 'border-l-emerald-400',
+					bg: 'bg-emerald-950/20',
+					tag: 'bg-emerald-500/15',
+					tagText: 'text-emerald-200'
+				};
+			case 'task_failed':
+				return {
+					border: 'border-l-rose-400',
+					bg: 'bg-rose-950/20',
+					tag: 'bg-rose-500/15',
+					tagText: 'text-rose-200'
+				};
+			case 'task_cancelled':
+				return {
+					border: 'border-l-zinc-500',
+					bg: 'bg-zinc-900/40',
+					tag: 'bg-zinc-700/40',
+					tagText: 'text-zinc-300'
+				};
 		}
 	}
 

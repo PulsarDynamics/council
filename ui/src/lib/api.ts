@@ -4,7 +4,7 @@
 // UI is previewable without a running orchestrator). The orchestrator itself
 // runs at the URL the Vite dev server proxies /api and /ws to.
 
-import type { Event, EventEnvelope, ForkSessionRequest } from './types';
+import type { Event, EventEnvelope, ForkSessionRequest, Task } from './types';
 import { startMockStream } from './mock';
 
 const ORCHESTRATOR_BASE: string = (import.meta.env.VITE_COUNCIL_API as string | undefined) ?? '';
@@ -77,6 +77,21 @@ export async function getSessionEvents(id: string): Promise<EventEnvelope[]> {
 	if (!res.ok) {
 		const text = await res.text();
 		throw new Error(`get session events failed: ${res.status} ${text}`);
+	}
+	return res.json();
+}
+
+/**
+ * Fetch the task board for a session. Returns an empty list if the
+ * session has no tasks yet. Used to hydrate `TaskBoard.s` on session
+ * load — after that, real-time updates flow over the WebSocket as
+ * `task_*` events.
+ */
+export async function getSessionTasks(id: string): Promise<Task[]> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/sessions/${encodeURIComponent(id)}/tasks`);
+	if (!res.ok) {
+		const text = await res.text();
+		throw new Error(`get session tasks failed: ${res.status} ${text}`);
 	}
 	return res.json();
 }
@@ -252,5 +267,17 @@ export function eventKindLabel(event: Event): string {
 			return 'session cancelled';
 		case 'error':
 			return 'error';
+		case 'task_created':
+			return `task: ${k.task.title}`;
+		case 'task_claimed':
+			return `task claimed: ${k.task.title}`;
+		case 'task_updated':
+			return `task updated: ${k.task.title}`;
+		case 'task_completed':
+			return `task done: ${k.task.title}`;
+		case 'task_failed':
+			return `task failed: ${k.task.title}`;
+		case 'task_cancelled':
+			return `task cancelled: ${k.task.title}`;
 	}
 }

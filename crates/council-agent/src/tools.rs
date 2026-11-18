@@ -9,11 +9,15 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use council_core::{EventEnvelope, EventKind, Tool, ToolContext, ToolOutput};
+use council_core::{
+    BoardStore, EventEnvelope, EventKind, TaskCommand, TaskCommandEnvelope, TaskPatch, TaskStatus,
+    Tool, ToolContext, ToolOutput, TASKS_COMMANDS_CHANNEL,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tracing::info;
+use uuid::Uuid;
 
 /// Trait alias for anything that can publish an envelope to the bus. Lets
 /// us decouple tools from the concrete `Bus` type.
@@ -444,11 +448,456 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+// ---------------- task board tools ----------------
+//
+// Six writers + two readers. Writers publish a `TaskCommandEnvelope` on
+// `council:tasks:commands` and return immediately; the orchestrator
+// applies the command and emits a `task_*` event on `council:events`
+// asynchronously. Readers query the board directly via `BoardStore`.
+
+/// Helper used by all six writer tools. Builds a `TaskCommandEnvelope`,
+/// JSON-encodes it, and publishes on the commands channel. Returns the
+/// envelope id (== command kind for debugging) so the tool can surface
+/// it in its result.
+async fn submit_command(
+    publisher: &dyn Publisher,
+    command: TaskCommand,
+) -> Result<(), String> {
+    let env = TaskCommandEnvelope { command };
+    let bytes = env
+        .encode()
+        .map_err(|e| format!("encode TaskCommandEnvelope: {e}"))?;
+    let client = redis::Client::open(redis_url_from_env())
+        .map_err(|e| format!("redis: {e}"))?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| format!("redis: {e}"))?;
+    let _: i64 = redis::AsyncCommands::publish(&mut conn, TASKS_COMMANDS_CHANNEL, bytes)
+        .await
+        .map_err(|e| format!("publish: {e}"))?;
+    // Suppress the unused-publisher warning — kept in case we route commands
+    // through the agent's normal publisher later (e.g. for replay).
+    let _ = publisher;
+    Ok(())
+}
+
+fn redis_url_from_env() -> String {
+    std::env::var("COUNCIL_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string())
+}
+
+// ---- create_task ----
+
+pub struct CreateTaskTool {
+    pub publisher: Arc<dyn Publisher>,
+}
+
+#[async_trait]
+impl Tool for CreateTaskTool {
+    fn name(&self) -> &str {
+        "create_task"
+    }
+    fn description(&self) -> &str {
+        "Create a new task on the session's board. Returns the assigned task id; \
+         the resulting TaskCreated event is published asynchronously."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Short, human-readable title." },
+                "description": { "type": "string", "description": "Longer description; may be empty." },
+                "depends_on": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional task ids this task depends on."
+                },
+                "metadata": { "type": "object", "description": "Free-form agent-defined metadata." }
+            },
+            "required": ["title"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'title'".to_string())?
+            .to_string();
+        let description = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let depends_on: Vec<Uuid> = args
+            .get("depends_on")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().and_then(|u| Uuid::parse_str(u).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let metadata = args.get("metadata").cloned().unwrap_or(Value::Null);
+        let command = TaskCommand::CreateTask {
+            session_id: ctx.session_id,
+            title,
+            description,
+            created_by: ctx.agent_name.clone(),
+            depends_on,
+            metadata,
+        };
+        submit_command(self.publisher.as_ref(), command)
+            .await
+            .map_err(|e| format!("create_task: {e}"))?;
+        Ok(json!({ "submitted": true, "session_id": ctx.session_id }))
+    }
+}
+
+// ---- claim_task ----
+
+pub struct ClaimTaskTool {
+    pub publisher: Arc<dyn Publisher>,
+}
+
+#[async_trait]
+impl Tool for ClaimTaskTool {
+    fn name(&self) -> &str {
+        "claim_task"
+    }
+    fn description(&self) -> &str {
+        "Claim a pending task on the board. Sets you as the owner. Fails if the \
+         task is already claimed or any dependency is not yet completed."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string", "description": "UUID of the task to claim." }
+            },
+            "required": ["task_id"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let task_id = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'task_id'".to_string())
+            .and_then(|s| Uuid::parse_str(s).map_err(|e| format!("bad task_id: {e}")))?;
+        let command = TaskCommand::ClaimTask {
+            session_id: ctx.session_id,
+            task_id,
+            agent: ctx.agent_name.clone(),
+        };
+        submit_command(self.publisher.as_ref(), command)
+            .await
+            .map_err(|e| format!("claim_task: {e}"))?;
+        Ok(json!({ "submitted": true, "task_id": task_id }))
+    }
+}
+
+// ---- update_task ----
+
+pub struct UpdateTaskTool {
+    pub publisher: Arc<dyn Publisher>,
+}
+
+#[async_trait]
+impl Tool for UpdateTaskTool {
+    fn name(&self) -> &str {
+        "update_task"
+    }
+    fn description(&self) -> &str {
+        "Patch a task you own: change status (claimed / in_progress), description, \
+         or metadata. Cannot complete, fail, or cancel — use the dedicated tools."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string" },
+                "status": {
+                    "type": "string",
+                    "enum": ["claimed", "in_progress"],
+                    "description": "New status (only these two via update)."
+                },
+                "description": { "type": "string" },
+                "metadata": { "type": "object" }
+            },
+            "required": ["task_id"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let task_id = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'task_id'".to_string())
+            .and_then(|s| Uuid::parse_str(s).map_err(|e| format!("bad task_id: {e}")))?;
+        let mut patch = TaskPatch::default();
+        if let Some(s) = args.get("status").and_then(|v| v.as_str()) {
+            patch.status = TaskStatus::parse(s);
+        }
+        if let Some(d) = args.get("description").and_then(|v| v.as_str()) {
+            patch.description = Some(d.to_string());
+        }
+        if let Some(m) = args.get("metadata") {
+            patch.metadata = Some(m.clone());
+        }
+        let command = TaskCommand::UpdateTask {
+            session_id: ctx.session_id,
+            task_id,
+            agent: ctx.agent_name.clone(),
+            patch,
+        };
+        submit_command(self.publisher.as_ref(), command)
+            .await
+            .map_err(|e| format!("update_task: {e}"))?;
+        Ok(json!({ "submitted": true, "task_id": task_id }))
+    }
+}
+
+// ---- complete_task ----
+
+pub struct CompleteTaskTool {
+    pub publisher: Arc<dyn Publisher>,
+}
+
+#[async_trait]
+impl Tool for CompleteTaskTool {
+    fn name(&self) -> &str {
+        "complete_task"
+    }
+    fn description(&self) -> &str {
+        "Mark a task you own as completed. Provide the deliverable in `output` — \
+         shape is agent-defined and surfaces in the UI."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string" },
+                "output": { "type": "object", "description": "Free-form result payload." }
+            },
+            "required": ["task_id", "output"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let task_id = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'task_id'".to_string())
+            .and_then(|s| Uuid::parse_str(s).map_err(|e| format!("bad task_id: {e}")))?;
+        let output = args.get("output").cloned().unwrap_or(Value::Null);
+        let command = TaskCommand::CompleteTask {
+            session_id: ctx.session_id,
+            task_id,
+            agent: ctx.agent_name.clone(),
+            output,
+        };
+        submit_command(self.publisher.as_ref(), command)
+            .await
+            .map_err(|e| format!("complete_task: {e}"))?;
+        Ok(json!({ "submitted": true, "task_id": task_id }))
+    }
+}
+
+// ---- fail_task ----
+
+pub struct FailTaskTool {
+    pub publisher: Arc<dyn Publisher>,
+}
+
+#[async_trait]
+impl Tool for FailTaskTool {
+    fn name(&self) -> &str {
+        "fail_task"
+    }
+    fn description(&self) -> &str {
+        "Mark a task you own as failed. Provide a short error string."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string" },
+                "error": { "type": "string", "description": "Human-readable failure reason." }
+            },
+            "required": ["task_id", "error"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let task_id = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'task_id'".to_string())
+            .and_then(|s| Uuid::parse_str(s).map_err(|e| format!("bad task_id: {e}")))?;
+        let error = args
+            .get("error")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'error'".to_string())?
+            .to_string();
+        let command = TaskCommand::FailTask {
+            session_id: ctx.session_id,
+            task_id,
+            agent: ctx.agent_name.clone(),
+            error,
+        };
+        submit_command(self.publisher.as_ref(), command)
+            .await
+            .map_err(|e| format!("fail_task: {e}"))?;
+        Ok(json!({ "submitted": true, "task_id": task_id }))
+    }
+}
+
+// ---- cancel_task ----
+
+pub struct CancelTaskTool {
+    pub publisher: Arc<dyn Publisher>,
+}
+
+#[async_trait]
+impl Tool for CancelTaskTool {
+    fn name(&self) -> &str {
+        "cancel_task"
+    }
+    fn description(&self) -> &str {
+        "Cancel a task. Allowed from any non-terminal state. Provide a short reason."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string" },
+                "reason": { "type": "string" }
+            },
+            "required": ["task_id", "reason"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let task_id = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'task_id'".to_string())
+            .and_then(|s| Uuid::parse_str(s).map_err(|e| format!("bad task_id: {e}")))?;
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let command = TaskCommand::CancelTask {
+            session_id: ctx.session_id,
+            task_id,
+            agent: ctx.agent_name.clone(),
+            reason,
+        };
+        submit_command(self.publisher.as_ref(), command)
+            .await
+            .map_err(|e| format!("cancel_task: {e}"))?;
+        Ok(json!({ "submitted": true, "task_id": task_id }))
+    }
+}
+
+// ---- list_tasks (reader) ----
+
+pub struct ListTasksTool {
+    pub store: BoardStore,
+}
+
+#[async_trait]
+impl Tool for ListTasksTool {
+    fn name(&self) -> &str {
+        "list_tasks"
+    }
+    fn description(&self) -> &str {
+        "List tasks on the current session's board. Optionally filter by status or by ownership."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "claimed", "in_progress", "completed", "failed", "cancelled"]
+                },
+                "assigned_to_me": { "type": "boolean", "description": "Only return tasks owned by this agent." },
+                "limit": { "type": "integer", "description": "Cap on results. Default 50." }
+            }
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let status = args
+            .get("status")
+            .and_then(|v| v.as_str())
+            .and_then(TaskStatus::parse);
+        let mine = args
+            .get("assigned_to_me")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let mut tasks = self
+            .store
+            .list(ctx.session_id, status)
+            .await
+            .map_err(|e| format!("list_tasks: {e}"))?;
+        if mine {
+            tasks.retain(|t| t.owner.as_deref() == Some(ctx.agent_name.as_str()));
+        }
+        if let Some(n) = limit {
+            tasks.truncate(n);
+        }
+        let count = tasks.len();
+        Ok(json!({ "tasks": tasks, "count": count }))
+    }
+}
+
+// ---- get_task (reader) ----
+
+pub struct GetTaskTool {
+    pub store: BoardStore,
+}
+
+#[async_trait]
+impl Tool for GetTaskTool {
+    fn name(&self) -> &str {
+        "get_task"
+    }
+    fn description(&self) -> &str {
+        "Read a single task by id. Returns the full task snapshot, or null if not found."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string" }
+            },
+            "required": ["task_id"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let task_id = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'task_id'".to_string())
+            .and_then(|s| Uuid::parse_str(s).map_err(|e| format!("bad task_id: {e}")))?;
+        let task = self
+            .store
+            .get(ctx.session_id, task_id)
+            .await
+            .map_err(|e| format!("get_task: {e}"))?;
+        Ok(json!({ "task": task }))
+    }
+}
+
 // ---------------- registry of built-in tools ----------------
 
 /// Built-in toolset. The agent passes its TOML `[tools].allowed` list
 /// through this filter to produce the per-agent registry.
-pub fn builtin_tools(publisher: Arc<dyn Publisher>) -> Vec<Arc<dyn Tool>> {
+pub fn builtin_tools(
+    publisher: Arc<dyn Publisher>,
+    store: BoardStore,
+) -> Vec<Arc<dyn Tool>> {
     use crate::tools_git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
     use crate::tools_web::{
         open_memory, MemoryDeleteTool, MemoryGetTool, MemoryListTool, MemorySearchTool,
@@ -467,7 +916,7 @@ pub fn builtin_tools(publisher: Arc<dyn Publisher>) -> Vec<Arc<dyn Tool>> {
         publisher: publisher.clone(),
         target_channel: "goal".into(),
     }));
-    v.push(Arc::new(AskUserTool { publisher }));
+    v.push(Arc::new(AskUserTool { publisher: publisher.clone() }));
     v.push(Arc::new(SearchCodeTool));
     v.push(Arc::new(WebSearchTool::new()));
     v.push(Arc::new(MemorySetTool(memory.clone())));
@@ -479,6 +928,15 @@ pub fn builtin_tools(publisher: Arc<dyn Publisher>) -> Vec<Arc<dyn Tool>> {
     v.push(Arc::new(GitDiffTool));
     v.push(Arc::new(GitLogTool));
     v.push(Arc::new(GitCommitTool));
+    // task board — six writers + two readers
+    v.push(Arc::new(CreateTaskTool { publisher: publisher.clone() }));
+    v.push(Arc::new(ClaimTaskTool { publisher: publisher.clone() }));
+    v.push(Arc::new(UpdateTaskTool { publisher: publisher.clone() }));
+    v.push(Arc::new(CompleteTaskTool { publisher: publisher.clone() }));
+    v.push(Arc::new(FailTaskTool { publisher: publisher.clone() }));
+    v.push(Arc::new(CancelTaskTool { publisher }));
+    v.push(Arc::new(ListTasksTool { store: store.clone() }));
+    v.push(Arc::new(GetTaskTool { store }));
     v
 }
 

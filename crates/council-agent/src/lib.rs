@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use council_core::{
-    ControlEnvelope, Event, EventEnvelope, CONTROL_CHANNEL,
+    BoardStore, ControlEnvelope, Event, EventEnvelope, CONTROL_CHANNEL,
 };
 use futures::StreamExt;
 use tokio::sync::Mutex;
@@ -69,7 +69,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
         .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
 
     let publisher: Arc<dyn Publisher> = Arc::new(RedisPublisher::new(&redis_url).await?);
-    let all_tools = builtin_tools(publisher.clone());
+    let board_store = BoardStore::connect(&redis_url).await?;
+    let all_tools = builtin_tools(publisher.clone(), board_store);
     let tools = filter_tools(all_tools, &spec.tools.allowed);
 
     let registry = ProviderRegistry::new();

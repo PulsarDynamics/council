@@ -93,6 +93,36 @@ impl SessionState {
                 EventKind::SessionCompleted { summary } => format!("session_completed: {summary}"),
                 EventKind::SessionCancelled { reason } => format!("session_cancelled: {reason}"),
                 EventKind::Error { source, message } => format!("error({source}): {message}"),
+                EventKind::TaskCreated { task } => {
+                    format!("task_created: {} ({})", task.title, task.status.as_str())
+                }
+                EventKind::TaskClaimed { task } => {
+                    format!(
+                        "task_claimed: {} by {}",
+                        task.title,
+                        task.owner.as_deref().unwrap_or("?")
+                    )
+                }
+                EventKind::TaskUpdated { task, changes } => {
+                    format!("task_updated: {} ({})", task.title, changes.join(","))
+                }
+                EventKind::TaskCompleted { task } => {
+                    format!("task_completed: {}", task.title)
+                }
+                EventKind::TaskFailed { task } => {
+                    format!(
+                        "task_failed: {} ({})",
+                        task.title,
+                        task.error.as_deref().unwrap_or("?")
+                    )
+                }
+                EventKind::TaskCancelled { task } => {
+                    format!(
+                        "task_cancelled: {} ({})",
+                        task.title,
+                        task.error.as_deref().unwrap_or("?")
+                    )
+                }
             };
             out.push_str("- ");
             out.push_str(&kind);

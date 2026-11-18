@@ -26,7 +26,15 @@ pub mod channels {
     pub const RESULT: &str = "result";
     /// Any agent can publish here; every subscribed agent will pick it up.
     pub const BROADCAST: &str = "broadcast";
+    /// Task board state events (TaskCreated, TaskClaimed, …). Agents opt
+    /// in by adding this to their `subscribes` list.
+    pub const TASKS: &str = "tasks";
 }
+
+/// Redis channel that carries `TaskCommandEnvelope`s from agents to the
+/// orchestrator. The orchestrator subscribes, validates, and applies
+/// commands to the canonical task board in Redis.
+pub const TASKS_COMMANDS_CHANNEL: &str = "council:tasks:commands";
 
 /// What goes on the wire on `EVENTS_CHANNEL`. JSON-encoded, UTF-8 bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]

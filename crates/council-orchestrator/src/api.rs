@@ -274,6 +274,23 @@ pub async fn get_session_events(
     Ok(Json(out))
 }
 
+/// GET /api/sessions/{id}/tasks — return every task on the session's
+/// board, sorted by created_at ascending. Empty list if the session
+/// hasn't created any tasks yet. The UI uses this to hydrate the task
+/// panel on session load; after that, real-time updates flow over the
+/// WebSocket as `task_*` events.
+pub async fn get_session_tasks(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<council_core::Task>>, (StatusCode, String)> {
+    let tasks = state
+        .board_store
+        .list(id, None)
+        .await
+        .map_err(internal)?;
+    Ok(Json(tasks))
+}
+
 // ---------------- providers file ----------------
 
 /// Return the on-disk path of the providers file plus its current contents.

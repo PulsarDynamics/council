@@ -32,7 +32,7 @@
 	let streamingBufs: Record<string, Record<string, string>> = $state({});
 
 	// Per-kind glyph + channel for the terminal-style row.
-	type DisplayKind = 'message' | 'thinking' | 'tool' | 'status' | 'system' | 'error' | 'llm' | 'session' | 'file' | 'delta';
+	type DisplayKind = 'message' | 'thinking' | 'tool' | 'status' | 'system' | 'error' | 'llm' | 'session' | 'file' | 'delta' | 'task';
 	function classify(k: EventKind): DisplayKind {
 		switch (k.type) {
 			case 'agent_message':
@@ -59,6 +59,13 @@
 				return 'session';
 			case 'file_change':
 				return 'file';
+			case 'task_created':
+			case 'task_claimed':
+			case 'task_updated':
+			case 'task_completed':
+			case 'task_failed':
+			case 'task_cancelled':
+				return 'task';
 		}
 	}
 
@@ -90,6 +97,18 @@
 				return '×';
 			case 'file_change':
 				return '✎';
+			case 'task_created':
+				return '+';
+			case 'task_claimed':
+				return '◐';
+			case 'task_updated':
+				return '~';
+			case 'task_completed':
+				return '✓';
+			case 'task_failed':
+				return '!';
+			case 'task_cancelled':
+				return '×';
 		}
 	}
 
@@ -123,6 +142,18 @@
 				return k.summary;
 			case 'session_cancelled':
 				return k.reason;
+			case 'task_created':
+				return `+ ${k.task.title}`;
+			case 'task_claimed':
+				return `${k.task.title} → ${k.task.owner ?? '?'}`;
+			case 'task_updated':
+				return `${k.task.title} (${k.changes.join(',')})`;
+			case 'task_completed':
+				return `✓ ${k.task.title}`;
+			case 'task_failed':
+				return `✗ ${k.task.title}: ${k.task.error ?? '?'}`;
+			case 'task_cancelled':
+				return `× ${k.task.title}`;
 		}
 	}
 

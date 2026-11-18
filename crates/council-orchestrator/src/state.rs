@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use council_core::BoardStore;
 use tokio::sync::broadcast;
 
 use crate::bus::Bus;
@@ -13,14 +14,15 @@ pub const WS_BROADCAST_CAPACITY: usize = 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub bus: Bus,
+    pub board_store: BoardStore,
     /// Sender for the in-process event broadcast. Every Redis event the
     /// orchestrator receives is also pushed here so WS clients can read it.
     pub events_tx: broadcast::Sender<council_core::EventEnvelope>,
 }
 
 impl AppState {
-    pub fn new(bus: Bus) -> Arc<Self> {
+    pub fn new(bus: Bus, board_store: BoardStore) -> Arc<Self> {
         let (events_tx, _rx) = broadcast::channel(WS_BROADCAST_CAPACITY);
-        Arc::new(Self { bus, events_tx })
+        Arc::new(Self { bus, board_store, events_tx })
     }
 }

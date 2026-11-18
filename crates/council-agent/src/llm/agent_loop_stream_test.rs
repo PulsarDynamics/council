@@ -72,6 +72,12 @@ fn event_type_name(k: &EventKind) -> &'static str {
         EventKind::SessionCompleted { .. } => "session_completed",
         EventKind::SessionCancelled { .. } => "session_cancelled",
         EventKind::Error { .. } => "error",
+        EventKind::TaskCreated { .. } => "task_created",
+        EventKind::TaskClaimed { .. } => "task_claimed",
+        EventKind::TaskUpdated { .. } => "task_updated",
+        EventKind::TaskCompleted { .. } => "task_completed",
+        EventKind::TaskFailed { .. } => "task_failed",
+        EventKind::TaskCancelled { .. } => "task_cancelled",
     }
 }
 

@@ -12,15 +12,16 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use council_core::EventEnvelope;
+use council_core::{BoardStore, EventEnvelope};
 use futures::StreamExt;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod agents;
 mod api;
-mod bus;
-mod state;
+pub mod board;
+pub mod bus;
+pub mod state;
 mod ws;
 
 use agents::{AgentEvent, ProcessManager};
@@ -34,6 +35,9 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
     let bus = Bus::connect(&redis_url)
         .await
         .with_context(|| format!("connecting to redis at {redis_url}"))?;
+    let board_store = BoardStore::connect(&redis_url)
+        .await
+        .with_context(|| format!("opening board store at {redis_url}"))?;
 
     // Load + spawn agent subprocesses.
     let agents_dir = std::env::var("COUNCIL_AGENTS_DIR")
@@ -52,9 +56,10 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
     spawn_agent_event_logger(&mut pm_rx);
 
     // Build the shared state and start forwarding Redis events to it.
-    let state = AppState::new(bus.clone());
+    let state = AppState::new(bus.clone(), board_store);
     spawn_event_forwarder(bus.clone(), state.events_tx.clone());
     spawn_event_persister(bus.clone(), state.clone());
+    spawn_board_handler(state.clone());
 
     // HTTP + WS router.
     let app = Router::new()
@@ -63,6 +68,7 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
         .route("/api/agents", get(api::list_agents))
         .route("/api/sessions", get(api::list_sessions).post(api::submit_goal))
         .route("/api/sessions/:id/events", get(api::get_session_events))
+        .route("/api/sessions/:id/tasks", get(api::get_session_tasks))
         .route("/api/control/swap", post(api::swap_provider))
         .route("/api/control/reset", post(api::reset_session))
         .route("/api/control/cancel", post(api::cancel_session))
@@ -155,6 +161,19 @@ fn spawn_agent_event_logger(rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>) {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     info!("shutdown signal received");
+}
+
+/// Spawn the task-board command handler. It subscribes to
+/// `council:tasks:commands`, applies commands atomically via `BoardStore`,
+/// and emits state events on `council:events`. On disconnect it logs and
+/// exits — the caller (orchestrator) is long-running so we just let it
+/// stop rather than retry.
+fn spawn_board_handler(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        if let Err(e) = board::run(state).await {
+            warn!(error = %e, "task board handler exited");
+        }
+    });
 }
 
 /// Print the version banner. Used by the binary entry point and tests.

@@ -5,16 +5,21 @@
 //! contract has a single source of truth.
 
 pub mod agent;
+pub mod board_store;
 pub mod bus;
 pub mod control;
 pub mod error;
 pub mod event;
 pub mod providers;
 pub mod session;
+pub mod task;
 pub mod tool;
 
 pub use agent::{AgentSpec, ModelConfig, PromptConfig, ToolsConfig};
-pub use bus::{channels, EventEnvelope, EVENTS_CHANNEL};
+pub use board_store::{BoardError, BoardStore};
+pub use bus::{
+    channels, EventEnvelope, EVENTS_CHANNEL, TASKS_COMMANDS_CHANNEL,
+};
 pub use control::{ControlEnvelope, ControlEvent, CONTROL_CHANNEL};
 pub use error::{CoreError, Result};
 pub use event::{AgentLifecycle, Event, EventId, EventKind, FileChangeKind};
@@ -22,4 +27,7 @@ pub use providers::{
     default_providers_path, ProviderConfig, ProviderEntry, ProviderKind, ProvidersFile,
 };
 pub use session::{Session, SessionId, SessionStatus};
+pub use task::{
+    Task, TaskCommand, TaskCommandEnvelope, TaskPatch, TaskStatus, WIRE_CONTRACT_VERSION,
+};
 pub use tool::{Tool, ToolContext, ToolOutput};

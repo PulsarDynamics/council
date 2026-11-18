@@ -5,6 +5,7 @@
 	import EventStream from '$lib/components/EventStream.svelte';
 	import FlowGraph from '$lib/components/FlowGraph.svelte';
 	import Inspector from '$lib/components/Inspector.svelte';
+	import TaskBoard from '$lib/components/TaskBoard.svelte';
 	import { agentsWithAccent } from '$lib/agentColors';
 	import {
 		cancelSession,
@@ -227,7 +228,7 @@
 		{/if}
 	</div>
 
-	<div class="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)_300px]">
+	<div class="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[220px_minmax(0,1fr)_260px_320px]">
 		<aside class="border-border hidden min-h-0 border-r lg:block">
 			<AgentRail
 				status={agentStatus}
@@ -254,6 +255,10 @@
 
 		<aside class="border-border hidden min-h-0 border-l lg:block">
 			<Inspector event={selectedEvent} goal={activeGoal} />
+		</aside>
+
+		<aside class="border-border hidden min-h-0 border-l lg:block">
+			<TaskBoard {events} {activeSessionId} {streamSource} />
 		</aside>
 	</div>
 

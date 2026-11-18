@@ -2,7 +2,7 @@
 // the orchestrator. Produces a realistic-looking session so the UI is
 // previewable offline. Timing is jittered so it doesn't feel mechanical.
 
-import type { Event, EventEnvelope } from './types';
+import type { Event, EventEnvelope, TaskStatus } from './types';
 
 const AGENTS = ['planner', 'designer', 'implementer'] as const;
 
@@ -84,6 +84,29 @@ export function startMockStream(
 		};
 		const wait = (ms: number) => sleep(jitter(ms), () => cancelled);
 
+		// Task-board script. Models the same flow the docs describe:
+		// planner creates tasks, designer/implementer claim and ship.
+		const taskIds: { title: string; id: string }[] = [];
+		const taskOf = (status: TaskStatus, owner: string | null) => ({
+			id: taskIds.find((t) => t.title === plansRef.value[0])?.id ?? uuid(),
+			session_id: '',
+			status,
+			description: '',
+			created_by: 'planner',
+			owner,
+			depends_on: [],
+			metadata: null,
+			output: null,
+			error: null,
+			created_at: new Date().toISOString(),
+			updated_at: new Date().toISOString(),
+			claimed_at: null,
+			completed_at: null
+		});
+		// Helper closure for the rest of the script — references the
+		// plans/specs picked below. We resolve them here and read inline.
+		const plansRef: { value: string[] } = { value: [] };
+
 		// SessionCreated
 		sessionId = uuid();
 		const goal = 'Add a Stripe webhook handler that records failed payments';
@@ -97,11 +120,32 @@ export function startMockStream(
 		send('broadcast', { type: 'agent_status', agent: 'planner', status: 'working' });
 		await wait(700);
 		const plans = SCRIPTED_PLANS[Math.floor(Math.random() * SCRIPTED_PLANS.length)];
+		plansRef.value = plans;
 		send('plan', {
 			type: 'agent_message',
 			agent: 'planner',
 			content: `Plan:\n${plans.map((p, i) => `  ${i + 1}. ${p}`).join('\n')}`
 		});
+		// Emit one task per plan item, with the next one depending on the
+		// previous — exercises the dependency-blocking path on the board.
+		for (let i = 0; i < plans.length; i++) {
+			const tid = uuid();
+			taskIds.push({ title: plans[i], id: tid });
+			send('tasks', {
+				type: 'task_created',
+				task: {
+					...taskOf('pending', null),
+					id: tid,
+					session_id: sessionId,
+					title: plans[i],
+					created_by: 'planner',
+					created_at: new Date().toISOString(),
+					updated_at: new Date().toISOString(),
+					depends_on: i > 0 ? [taskIds[i - 1].id] : []
+				}
+			});
+			await wait(150);
+		}
 		send('plan', {
 			type: 'llm_call',
 			agent: 'planner',
@@ -123,6 +167,38 @@ export function startMockStream(
 			agent: 'designer',
 			content: `Spec:\n${specs.map((s, i) => `  - ${s}`).join('\n')}`
 		});
+		// Designer claims the first task.
+		if (taskIds[0]) {
+			send('tasks', {
+				type: 'task_claimed',
+				task: {
+					...taskOf('pending', null),
+					id: taskIds[0].id,
+					session_id: sessionId,
+					title: taskIds[0].title,
+					status: 'claimed',
+					owner: 'designer',
+					claimed_at: new Date().toISOString(),
+					updated_at: new Date().toISOString()
+				}
+			});
+			await wait(250);
+			send('tasks', {
+				type: 'task_completed',
+				task: {
+					...taskOf('pending', null),
+					id: taskIds[0].id,
+					session_id: sessionId,
+					title: taskIds[0].title,
+					status: 'completed',
+					owner: 'designer',
+					claimed_at: new Date(Date.now() - 200).toISOString(),
+					completed_at: new Date().toISOString(),
+					updated_at: new Date().toISOString(),
+					output: { files_changed: ['crates/council-core/src/event.rs'] }
+				}
+			});
+		}
 		send('spec', {
 			type: 'tool_call',
 			agent: 'designer',
@@ -149,6 +225,50 @@ export function startMockStream(
 			kind: 'modified',
 			diff: '@@ -42,6 +42,10 @@\n+    pub channel: String,\n'
 		});
+		// Implementer claims + completes the second task.
+		if (taskIds[1]) {
+			send('tasks', {
+				type: 'task_claimed',
+				task: {
+					id: taskIds[1].id,
+					session_id: sessionId,
+					title: taskIds[1].title,
+					description: '',
+					status: 'claimed',
+					created_by: 'planner',
+					owner: 'implementer',
+					depends_on: [],
+					metadata: null,
+					output: null,
+					error: null,
+					created_at: new Date().toISOString(),
+					updated_at: new Date().toISOString(),
+					claimed_at: new Date().toISOString(),
+					completed_at: null
+				}
+			});
+			await wait(150);
+			send('tasks', {
+				type: 'task_completed',
+				task: {
+					id: taskIds[1].id,
+					session_id: sessionId,
+					title: taskIds[1].title,
+					description: '',
+					status: 'completed',
+					created_by: 'planner',
+					owner: 'implementer',
+					depends_on: [],
+					metadata: null,
+					output: { lines: 12 },
+					error: null,
+					created_at: new Date().toISOString(),
+					updated_at: new Date().toISOString(),
+					claimed_at: new Date(Date.now() - 100).toISOString(),
+					completed_at: new Date().toISOString()
+				}
+			});
+		}
 		send('result', {
 			type: 'agent_message',
 			agent: 'implementer',

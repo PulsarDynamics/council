@@ -1,13 +1,15 @@
-//! The 12-type event wire contract.
-//!
-//! Every event has a stable `id` (UUID v4), a `session_id` it belongs to, an
-//! ISO-8601 `timestamp`, and a `kind` discriminator. Adding a new event kind
-//! is a breaking change to the wire contract — bump the version in
-//! `docs/WIRE_CONTRACT.md` and update the UI's TypeScript types in the same PR.
+//! The wire-contract event enum. Twenty kinds as of WIRE_CONTRACT_VERSION 2
+//! (the task board adds six). Every event has a stable `id` (UUID v4), a
+//! `session_id` it belongs to, an ISO-8601 `timestamp`, and a `kind`
+//! discriminator. Adding a new event kind is a breaking change to the wire
+//! contract — bump `WIRE_CONTRACT_VERSION` (in `task.rs`) and update the
+//! UI's TypeScript types in `ui/src/lib/types.ts` in the same PR.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::task::Task;
 
 pub type EventId = Uuid;
 
@@ -85,6 +87,21 @@ pub enum EventKind {
     SessionCancelled { reason: String },
     /// An error occurred somewhere in the system.
     Error { source: String, message: String },
+    // ----- task board (added in WIRE_CONTRACT_VERSION 2) -----
+    /// A task was created on the session's board. Full task snapshot.
+    TaskCreated { task: Task },
+    /// A task was claimed (owner assigned). Full task snapshot.
+    TaskClaimed { task: Task },
+    /// A task was patched (status / metadata / description changed).
+    /// `changes` lists the field names that were touched so the UI can
+    /// do targeted re-renders.
+    TaskUpdated { task: Task, changes: Vec<String> },
+    /// A task was completed. Full task snapshot; `output` is in `task.output`.
+    TaskCompleted { task: Task },
+    /// A task was marked failed. `error` is in `task.error`.
+    TaskFailed { task: Task },
+    /// A task was cancelled. `error` field on the task carries the reason.
+    TaskCancelled { task: Task },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

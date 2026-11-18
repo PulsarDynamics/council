@@ -2,7 +2,7 @@
 //! subscribe side of `EVENTS_CHANNEL`. Envelopes are JSON over the wire.
 
 use anyhow::{Context, Result};
-use council_core::{ControlEnvelope, EventEnvelope, CONTROL_CHANNEL};
+use council_core::{ControlEnvelope, EventEnvelope, TaskCommandEnvelope, CONTROL_CHANNEL, TASKS_COMMANDS_CHANNEL};
 use futures::StreamExt;
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
@@ -85,6 +85,45 @@ impl Bus {
                     Ok(env) => Some(env),
                     Err(e) => {
                         warn!(error = %e, "failed to decode envelope; dropping");
+                        None
+                    }
+                }
+            })
+            .boxed();
+
+        Ok(stream)
+    }
+
+    /// Subscribe to `council:tasks:commands` and yield each envelope.
+    /// Same reconnect-on-disconnect contract as `subscribe()`.
+    pub async fn subscribe_tasks_commands(
+        &self,
+    ) -> Result<futures::stream::BoxStream<'static, TaskCommandEnvelope>> {
+        let client = redis::Client::open(
+            std::env::var("COUNCIL_REDIS_URL")
+                .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string()),
+        )?;
+        let mut pubsub = client.get_async_pubsub().await.context("redis PUBSUB")?;
+        pubsub
+            .subscribe(TASKS_COMMANDS_CHANNEL)
+            .await
+            .context("redis SUBSCRIBE tasks")?;
+        warn!(channel = TASKS_COMMANDS_CHANNEL, "subscribed to task commands");
+
+        let stream = pubsub
+            .into_on_message()
+            .filter_map(|msg| async move {
+                let payload: Vec<u8> = match msg.get_payload() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(error = %e, "non-bytes payload on tasks commands channel");
+                        return None;
+                    }
+                };
+                match TaskCommandEnvelope::decode(&payload) {
+                    Ok(env) => Some(env),
+                    Err(e) => {
+                        warn!(error = %e, "failed to decode task command; dropping");
                         None
                     }
                 }
