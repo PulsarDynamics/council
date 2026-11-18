@@ -4,13 +4,15 @@
 	import type { AgentLifecycle } from '$lib/types';
 
 	interface Props {
+		/** Agents to render. Defaults to the static starter roster in mock mode. */
+		agents?: AgentWithAccent[];
 		/** Map of agent id -> lifecycle status from the wire. */
 		status: Record<string, AgentLifecycle>;
 		/** Filter set: empty = show all. */
 		filter: string[];
 		onToggle?: (id: string) => void;
 	}
-	let { status, filter, onToggle }: Props = $props();
+	let { agents = agentsWithAccent, status, filter, onToggle }: Props = $props();
 
 	const STATUS_LABEL: Record<AgentLifecycle, string> = {
 		idle: 'idle',
@@ -38,12 +40,12 @@
 			Agents
 		</span>
 		<span class="font-mono text-[11px] text-muted-foreground">
-			{agentsWithAccent.length}
+			{agents.length}
 		</span>
 	</header>
 
 	<ul>
-		{#each agentsWithAccent as agent (agent.id)}
+		{#each agents as agent (agent.id)}
 			{@const st = status[agent.id] ?? 'idle'}
 			{@const muted = filter.length > 0 && !filter.includes(agent.id)}
 			{@const live = liveOf(st)}

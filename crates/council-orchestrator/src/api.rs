@@ -34,7 +34,7 @@ pub async fn version() -> impl IntoResponse {
     }))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct AgentDto {
     pub name: String,
     pub subscribes: Vec<String>,
@@ -44,14 +44,24 @@ pub struct AgentDto {
     pub tools: Vec<String>,
 }
 
+impl From<&council_core::AgentSpec> for AgentDto {
+    fn from(spec: &council_core::AgentSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            subscribes: spec.subscribes.clone(),
+            publishes: spec.publishes.clone(),
+            model: spec.model.name.clone(),
+            provider: spec.model.provider.clone(),
+            tools: spec.tools.allowed.iter().cloned().collect(),
+        }
+    }
+}
+
 pub async fn list_agents(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<AgentDto>>, StatusCode> {
-    // The process manager isn't on AppState yet — expose via a one-shot
-    // collection on state. For now this is a placeholder; the WS channel
-    // is the real-time view of the Council.
-    let _ = &state;
-    Ok(Json(Vec::new()))
+    let list = state.agents.iter().map(AgentDto::from).collect();
+    Ok(Json(list))
 }
 
 #[derive(Debug, Deserialize)]
@@ -521,4 +531,40 @@ pub async fn cancel_session(
             req.reason.as_deref().unwrap_or("user cancelled")
         ),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use council_core::{AgentSpec, ModelConfig, PromptConfig, ToolsConfig};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn agent_dto_converts_from_spec() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert("read_file".to_string());
+        allowed.insert("list_dir".to_string());
+        let spec = AgentSpec {
+            name: "planner".into(),
+            subscribes: vec!["goal".into()],
+            publishes: vec!["plan".into(), "broadcast".into()],
+            model: ModelConfig {
+                provider: "openai".into(),
+                name: "gpt-4o".into(),
+                temperature: 0.3,
+            },
+            prompt: PromptConfig {
+                system: "plan".into(),
+                template: None,
+            },
+            tools: ToolsConfig { allowed },
+        };
+        let dto = AgentDto::from(&spec);
+        assert_eq!(dto.name, "planner");
+        assert_eq!(dto.subscribes, vec!["goal"]);
+        assert_eq!(dto.publishes, vec!["plan", "broadcast"]);
+        assert_eq!(dto.provider, "openai");
+        assert_eq!(dto.model, "gpt-4o");
+        assert_eq!(dto.tools, vec!["list_dir", "read_file"]);
+    }
 }

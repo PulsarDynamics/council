@@ -7,6 +7,7 @@
 // `--color-agent-researcher` token in layout.css.
 
 import { agents, type AgentSummary } from './agents';
+import type { AgentDto } from './api';
 
 export interface AgentWithAccent extends AgentSummary {
 	accent: string;
@@ -35,3 +36,26 @@ export const agentsWithAccent: AgentWithAccent[] = agents.map((a) => ({
 	id: a.name.toLowerCase(),
 	accent: accentOf(a.name),
 }));
+
+const roleByName: Record<string, string> = Object.fromEntries(
+	agents.map((a) => [a.name.toLowerCase(), a.role])
+);
+
+function titleCase(s: string): string {
+	return s ? s[0].toUpperCase() + s.slice(1) : s;
+}
+
+export function toAgentsWithAccent(dtos: AgentDto[]): AgentWithAccent[] {
+	return dtos.map((d) => {
+		const id = d.name.toLowerCase();
+		const role = roleByName[id] ?? `${d.provider}/${d.model}`;
+		return {
+			id,
+			name: titleCase(d.name),
+			role,
+			subscribes: d.subscribes,
+			publishes: d.publishes,
+			accent: accentOf(d.name),
+		};
+	});
+}

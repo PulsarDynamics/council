@@ -45,10 +45,11 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
         .unwrap_or_else(|_| PathBuf::from("agents"));
     let agent_bin = std::env::var("COUNCIL_AGENT_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("council-agent"));
+        .unwrap_or_else(|_| default_agent_bin());
 
     let mut pm = ProcessManager::load(&agents_dir, agent_bin)
         .with_context(|| format!("loading agents from {}", agents_dir.display()))?;
+    let specs: Vec<council_core::AgentSpec> = pm.specs().cloned().collect();
     info!(count = pm.len(), dir = %agents_dir.display(), "loaded agents");
 
     let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel::<AgentEvent>(256);
@@ -56,7 +57,7 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
     spawn_agent_event_logger(&mut pm_rx);
 
     // Build the shared state and start forwarding Redis events to it.
-    let state = AppState::new(bus.clone(), board_store);
+    let state = AppState::with_agents(bus.clone(), board_store, specs);
     spawn_event_forwarder(bus.clone(), state.events_tx.clone());
     spawn_event_persister(bus.clone(), state.clone());
     spawn_board_handler(state.clone());

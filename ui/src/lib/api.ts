@@ -9,6 +9,24 @@ import { startMockStream } from './mock';
 
 const ORCHESTRATOR_BASE: string = (import.meta.env.VITE_COUNCIL_API as string | undefined) ?? '';
 
+export interface AgentDto {
+	name: string;
+	subscribes: string[];
+	publishes: string[];
+	model: string;
+	provider: string;
+	tools: string[];
+}
+
+export async function listAgents(): Promise<AgentDto[]> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/agents`);
+	if (!res.ok) {
+		const text = await res.text();
+		throw new Error(`list agents failed: ${res.status} ${text}`);
+	}
+	return res.json();
+}
+
 export interface SubmitGoalResponse {
 	session_id: string;
 	created_at: string;

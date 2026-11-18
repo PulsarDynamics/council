@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # scripts/dev.sh — one-shot dev environment for Council.
-# Starts Redis, the orchestrator, the planner agent, and the SvelteKit UI.
-# Each runs in its own process. Ctrl-C in this terminal kills the orchestrator
-# and planner; Redis and the UI are left running (Ctrl-C twice to kill the UI).
+# Starts Redis, the orchestrator (which spawns and supervises all agents
+# under agents/*.toml), and the SvelteKit UI.
+# Ctrl-C in this terminal kills the orchestrator; Redis and the UI are
+# left running (Ctrl-C twice to kill the UI).
 
 set -euo pipefail
 
@@ -34,31 +35,23 @@ fi
 echo "Building workspace (cargo build --workspace)..."
 cargo build --workspace
 
-# --- 4. Launch orchestrator + planner agent in background ---
+# --- 4. Launch orchestrator in background (supervises agents/*.toml) ---
 echo "Starting orchestrator (logs: /tmp/council-orchestrator.log)..."
 RUST_LOG="${RUST_LOG:-info}" \
   ./target/debug/council-orchestrator serve --bind "${COUNCIL_BIND:-0.0.0.0:8080}" \
   > /tmp/council-orchestrator.log 2>&1 &
 echo $! > /tmp/council-orchestrator.pid
 
-echo "Starting planner agent (logs: /tmp/council-agent-planner.log)..."
-RUST_LOG="${RUST_LOG:-info}" \
-  ./target/debug/council-agent run --config agents/planner.toml \
-  > /tmp/council-agent-planner.log 2>&1 &
-echo $! > /tmp/council-agent-planner.pid
-
 cleanup() {
   echo "Stopping background processes..."
   [[ -f /tmp/council-orchestrator.pid ]] && kill "$(cat /tmp/council-orchestrator.pid)" 2>/dev/null || true
-  [[ -f /tmp/council-agent-planner.pid ]] && kill "$(cat /tmp/council-agent-planner.pid)" 2>/dev/null || true
-  rm -f /tmp/council-orchestrator.pid /tmp/council-agent-planner.pid
+  rm -f /tmp/council-orchestrator.pid
 }
 trap cleanup EXIT INT TERM
 
 echo
 echo "Council running."
-echo "  Orchestrator:  http://${COUNCIL_BIND:-0.0.0.0:8080}"
-echo "  Planner agent: PID $(cat /tmp/council-agent-planner.pid)"
+echo "  Orchestrator:  http://${COUNCIL_BIND:-0.0.0.0:8080} (supervising agents/*.toml)"
 echo
 echo "Now starting SvelteKit UI in the foreground. Ctrl-C here to stop everything."
 echo

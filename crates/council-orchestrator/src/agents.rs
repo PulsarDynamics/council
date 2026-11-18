@@ -91,9 +91,7 @@ impl ProcessManager {
         self.agents.len()
     }
 
-    /// Iterate the parsed specs (read-only). Kept public so future
-    /// `/api/agents` and health endpoints can surface them.
-    #[allow(dead_code)]
+    /// Iterate the parsed specs (read-only).
     pub fn specs(&self) -> impl Iterator<Item = &AgentSpec> {
         self.agents.iter().map(|a| &a.spec)
     }

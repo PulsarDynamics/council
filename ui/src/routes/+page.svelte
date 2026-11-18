@@ -6,9 +6,10 @@
 	import FlowGraph from '$lib/components/FlowGraph.svelte';
 	import Inspector from '$lib/components/Inspector.svelte';
 	import TaskBoard from '$lib/components/TaskBoard.svelte';
-	import { agentsWithAccent } from '$lib/agentColors';
+	import { agentsWithAccent, toAgentsWithAccent, type AgentWithAccent } from '$lib/agentColors';
 	import {
 		cancelSession,
+		listAgents,
 		submitGoal,
 		subscribeToEvents,
 		type StreamSource
@@ -42,6 +43,7 @@
 	let activeSessionId: string | null = $state(null);
 	let activeGoal: string = $state('');
 	let streamSource: StreamSource | 'connecting' = $state('connecting');
+	let loadedAgents: AgentWithAccent[] = $state(agentsWithAccent);
 
 	// Per-agent lifecycle + accumulated token counts. Token totals are
 	// derived from `llm_call` events; the rail shows the latest status
@@ -114,10 +116,30 @@
 		}
 	}
 
+	async function loadAgentsFromApi() {
+		try {
+			const dtos = await listAgents();
+			if (dtos.length > 0) {
+				const mapped = toAgentsWithAccent(dtos);
+				loadedAgents = mapped;
+				for (const a of mapped) {
+					if (!(a.id in agentStatus)) {
+						agentStatus[a.id] = 'idle';
+					}
+				}
+			}
+		} catch (err) {
+			console.warn('listAgents failed', err);
+		}
+	}
+
 	onMount(() => {
 		streamHandle = subscribeToEvents(
 			(env) => trackEvent(env),
-			(s) => (streamSource = s)
+			(s) => {
+				streamSource = s;
+				if (s === 'orchestrator') void loadAgentsFromApi();
+			}
 		);
 	});
 
@@ -231,6 +253,7 @@
 	<div class="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[220px_minmax(0,1fr)_260px_320px]">
 		<aside class="border-border hidden min-h-0 border-r lg:block">
 			<AgentRail
+				agents={loadedAgents}
 				status={agentStatus}
 				filter={agentFilter}
 				onToggle={toggleAgent}
