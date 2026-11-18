@@ -56,7 +56,7 @@ council/
 ├── crates/
 │   ├── council-core/               # shared types: Event, Tool, AgentSpec, wire schema
 │   ├── council-orchestrator/       # `serve` subcommand — Axum + WS + agent process manager
-│   └── council-agent/              # `agent` subcommand — LLM client + 7 tools + TOML loader
+│   └── council-agent/              # `agent` subcommand — LLM client + 26 tools + TOML loader
 ├── agents/                         # starter agent TOML configs
 │   ├── planner.toml
 │   ├── designer.toml
@@ -64,7 +64,9 @@ council/
 ├── examples/agents/                # bonus: researcher, code-reviewer, devops
 ├── ui/                             # SvelteKit (Svelte 5 + TS strict + Tailwind 4)
 ├── docs/
-│   ├── WIRE_CONTRACT.md            # the 12 event types — full schema
+│   ├── WIRE_CONTRACT.md            # the 20 event types (v2) — full schema
+│   ├── TASK_BOARD.md               # per-session Redis task board design
+│   ├── AI_COMPANY_PLAN.md          # vector DB + stateful workflow roadmap
 │   ├── AGENT_SCHEMA.md             # TOML schema for agent configs
 │   └── DEV.md                      # dev workflow, debugging, troubleshooting
 ├── scripts/
@@ -139,15 +141,15 @@ allowed = ["read_file", "search_code", "ask_user"]
 
 ---
 
-## 6. Wire contract (12 event types)
+## 6. Wire contract (20 event types, v2)
 
-See `docs/WIRE_CONTRACT.md` for the full schema. Short version:
+See `docs/WIRE_CONTRACT.md` and `docs/TASK_BOARD.md` for the full schema. Short version:
 
-`user_message` · `agent_message` · `agent_thinking` · `tool_call` · `tool_result` · `file_change` · `agent_status` · `llm_call` · `system` · `session_created` · `session_completed` · `error`
+`user_message` · `agent_message` · `agent_message_delta` · `agent_thinking` · `tool_call` · `tool_result` · `file_change` · `agent_status` · `llm_call` · `system` · `session_created` · `session_completed` · `session_cancelled` · `error` · `task_created` · `task_claimed` · `task_updated` · `task_completed` · `task_failed` · `task_cancelled`
 
 **Rules**:
 - Every event has a stable `id` (UUID), `session_id`, `timestamp` (RFC3339), and `kind` discriminator.
-- Adding a new event type is a breaking change to the wire contract. Bump the contract version in `docs/WIRE_CONTRACT.md` and update the UI's TypeScript types in the same PR.
+- Adding a new event type is a breaking change to the wire contract. Bump `WIRE_CONTRACT_VERSION` in `crates/council-core/src/task.rs`, update `docs/WIRE_CONTRACT.md`, and update `ui/src/lib/types.ts` in the same PR.
 - The orchestrator never fabricates events. If something happened, it gets a kind. If it didn't, it doesn't.
 
 ---
