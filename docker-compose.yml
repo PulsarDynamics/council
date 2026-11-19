@@ -46,7 +46,21 @@ services:
       timeout: 3s
       retries: 5
 
+  ingest:
+    profiles: ["multimodal"]
+    build: ./services/ingest
+    container_name: council-ingest
+    restart: unless-stopped
+    ports:
+      - "${COUNCIL_INGEST_PORT:-8090}:8090"
+    environment:
+      MULTIVECTOR_MODEL: ${COUNCIL_MULTIVECTOR_MODEL:-lightonai/Reason-ModernColBERT}
+      MULTIVECTOR_DIM: ${COUNCIL_MULTIVECTOR_DIM:-128}
+    volumes:
+      - council-ingest-cache:/root/.cache
+
 volumes:
   council-redis-data:
   council-postgres-data:
   council-qdrant-data:
+  council-ingest-cache:
