@@ -26,6 +26,7 @@ pub mod board;
 pub mod bus;
 pub mod state;
 pub mod workflow;
+pub mod worktree;
 mod ws;
 
 use agents::{AgentEvent, ProcessManager};

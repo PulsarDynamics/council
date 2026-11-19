@@ -3,12 +3,14 @@
 //! stateful `CompanyState`, bounded QA retry loop, and restart recovery.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use council_core::{
-    channels, ArtifactKind, CompanyState, Event, EventEnvelope, EventKind, InterruptKind,
-    PrdStatus, QaEscalationAction, ResumeDecision, WorkflowCommand, WorkflowStage, WorkflowStatus,
+    channels, ArtifactKind, BugfixTarget, CompanyState, EngineeringState, Event, EventEnvelope,
+    EventKind, InterruptKind, PrdStatus, QaEscalationAction, ResumeDecision, WorkflowCommand,
+    WorkflowStage, WorkflowStatus,
 };
 use council_store::{
     HumanInterruptRecord, NewHumanInterrupt, NewProject, NewWorkflowRun, PgStore, UpdateWorkflowRun,
@@ -23,6 +25,7 @@ use uuid::Uuid;
 
 use crate::bus::Bus;
 use crate::state::AppState;
+use crate::worktree::{WorktreeError, WorktreeManager};
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const MAX_RETRIES_CAP: u32 = 20;
@@ -56,6 +59,9 @@ pub enum WorkflowError {
 
     #[error("event bus error: {0}")]
     Bus(String),
+
+    #[error("worktree error: {0}")]
+    Worktree(#[from] WorktreeError),
 }
 
 /// Sink used by [`WorkflowEngine`] to emit workflow lifecycle events and stage
@@ -113,15 +119,26 @@ pub struct RecoveryReport {
 pub struct WorkflowEngine {
     store: PgStore,
     publisher: Arc<dyn WorkflowEventPublisher>,
+    worktrees: WorktreeManager,
     run_locks: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
 }
 
 impl WorkflowEngine {
     /// Construct a new workflow engine backed by `store` and `publisher`.
     pub fn new(store: PgStore, publisher: Arc<dyn WorkflowEventPublisher>) -> Self {
+        Self::with_worktrees(store, publisher, WorktreeManager::from_env())
+    }
+
+    /// Construct a workflow engine with an explicit [`WorktreeManager`].
+    pub fn with_worktrees(
+        store: PgStore,
+        publisher: Arc<dyn WorkflowEventPublisher>,
+        worktrees: WorktreeManager,
+    ) -> Self {
         Self {
             store,
             publisher,
+            worktrees,
             run_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -260,6 +277,7 @@ impl WorkflowEngine {
             WorkflowStage::MarketResearch,
             &company_state,
             None,
+            None,
         )
         .await?;
 
@@ -315,7 +333,7 @@ impl WorkflowEngine {
                 run.status
             )));
         }
-        if run.current_stage != stage.as_str() {
+        if !is_stage_active(&run.current_stage, stage) {
             return Err(WorkflowError::InvalidTransition(format!(
                 "run {run_id} is at stage {}, cannot complete {}",
                 run.current_stage,
@@ -353,7 +371,7 @@ impl WorkflowEngine {
                     .await?;
                 self.emit_stage_changed(run.id, run.session_id, stage, next, company_state.retry_count)
                     .await?;
-                self.dispatch_stage(run.id, run.session_id, next, &company_state, None)
+                self.dispatch_stage(run.id, run.session_id, next, &company_state, None, None)
                     .await?;
                 Ok(updated)
             }
@@ -422,35 +440,203 @@ impl WorkflowEngine {
                 .await?;
                 Ok(updated)
             }
-            WorkflowStage::ArchitectAndCode => {
+            WorkflowStage::Architect => {
+                let mut eng = parse_engineering_state(engineering_state.as_ref(), &company_state)?;
+
                 if let Some(spec) = non_empty_str(&output, "architecture_spec") {
-                    company_state.architecture_spec = spec;
+                    company_state.architecture_spec = spec.clone();
+                    eng.architecture_spec = spec;
+                } else if company_state.architecture_spec.is_empty() {
+                    if let Some(artifact) = self
+                        .store
+                        .get_latest_artifact(run_id, ArtifactKind::ArchitectureSpec.as_str())
+                        .await?
+                    {
+                        company_state.architecture_spec = artifact.content_md.clone();
+                        eng.architecture_spec = artifact.content_md;
+                    }
                 }
+
                 if let Some(contract) = non_empty_str(&output, "api_contract") {
-                    company_state.api_contract = contract;
+                    company_state.api_contract = contract.clone();
+                    eng.api_contract = contract;
+                } else if company_state.api_contract.is_empty() {
+                    if let Some(artifact) = self
+                        .store
+                        .get_latest_artifact(run_id, ArtifactKind::ApiContract.as_str())
+                        .await?
+                    {
+                        company_state.api_contract = artifact.content_md.clone();
+                        eng.api_contract = artifact.content_md;
+                    }
                 }
-                if let Some(files) = output.get("changed_files").and_then(|v| v.as_array()) {
-                    let collected = files
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string));
-                    company_state.append_changed_files(collected);
+
+                let bugfix_target = output
+                    .get("bugfix_target")
+                    .and_then(|v| v.as_str())
+                    .and_then(BugfixTarget::parse)
+                    .unwrap_or(BugfixTarget::Both);
+                eng.bugfix_target = bugfix_target;
+
+                let need_be = matches!(bugfix_target, BugfixTarget::Both | BugfixTarget::BackendOnly);
+                let need_fe = matches!(bugfix_target, BugfixTarget::Both | BugfixTarget::FrontendOnly);
+                eng.backend_done = !need_be;
+                eng.frontend_done = !need_fe;
+                eng.backend_summary = None;
+                eng.frontend_summary = None;
+
+                let short = short_run_id(run.id);
+                let has_git_integration = company_state
+                    .repo_path
+                    .as_ref()
+                    .filter(|_| eng.integration_worktree.is_some())
+                    .cloned();
+
+                if need_be {
+                    if let Some(ref repo) = has_git_integration {
+                        let wt = self
+                            .worktrees
+                            .prepare_worker_worktree(Path::new(repo), &eng.repo_branch, run.id, "be")
+                            .await?;
+                        eng.backend_branch = Some(wt.branch);
+                        eng.backend_worktree = Some(wt.path.to_string_lossy().into_owned());
+                    } else {
+                        eng.backend_branch = Some(format!("council/{short}-be"));
+                        eng.backend_worktree = None;
+                    }
+                } else {
+                    eng.backend_branch = None;
+                    eng.backend_worktree = None;
+                }
+
+                if need_fe {
+                    if let Some(ref repo) = has_git_integration {
+                        let wt = self
+                            .worktrees
+                            .prepare_worker_worktree(Path::new(repo), &eng.repo_branch, run.id, "fe")
+                            .await?;
+                        eng.frontend_branch = Some(wt.branch);
+                        eng.frontend_worktree = Some(wt.path.to_string_lossy().into_owned());
+                    } else {
+                        eng.frontend_branch = Some(format!("council/{short}-fe"));
+                        eng.frontend_worktree = None;
+                    }
+                } else {
+                    eng.frontend_branch = None;
+                    eng.frontend_worktree = None;
+                }
+
+                let next_container = match bugfix_target {
+                    BugfixTarget::Both => WorkflowStage::ArchitectAndCode,
+                    BugfixTarget::BackendOnly => WorkflowStage::BackendDev,
+                    BugfixTarget::FrontendOnly => WorkflowStage::FrontendDev,
+                };
+                let eng_json = serde_json::to_value(&eng)?;
+                let updated = self
+                    .persist_transition(
+                        &run,
+                        next_container,
+                        WorkflowStatus::Running,
+                        &company_state,
+                        Some(eng_json),
+                    )
+                    .await?;
+
+                if need_be {
+                    self.emit_stage_changed(
+                        run.id,
+                        run.session_id,
+                        stage,
+                        WorkflowStage::BackendDev,
+                        company_state.retry_count,
+                    )
+                    .await?;
+                    self.dispatch_stage(
+                        run.id,
+                        run.session_id,
+                        WorkflowStage::BackendDev,
+                        &company_state,
+                        Some(&eng),
+                        None,
+                    )
+                    .await?;
+                }
+                if need_fe {
+                    self.emit_stage_changed(
+                        run.id,
+                        run.session_id,
+                        stage,
+                        WorkflowStage::FrontendDev,
+                        company_state.retry_count,
+                    )
+                    .await?;
+                    self.dispatch_stage(
+                        run.id,
+                        run.session_id,
+                        WorkflowStage::FrontendDev,
+                        &company_state,
+                        Some(&eng),
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(updated)
+            }
+            WorkflowStage::BackendDev | WorkflowStage::FrontendDev => {
+                let eng = parse_engineering_state(engineering_state.as_ref(), &company_state)?;
+                self.complete_engineering_worker(
+                    &run,
+                    stage,
+                    &output,
+                    &mut company_state,
+                    eng,
+                )
+                .await
+            }
+            WorkflowStage::Integrator => {
+                let mut eng = parse_engineering_state(engineering_state.as_ref(), &company_state)?;
+                if let Some(files) = extract_string_list(&output, "changed_files") {
+                    company_state.append_changed_files(files.clone());
+                    eng.append_changed_files(files);
                 }
                 company_state.qa_error_trace = None;
+                eng.qa_error_trace = None;
+
+                if let (Some(ref repo), Some(_)) = (&company_state.repo_path, &eng.integration_worktree)
+                {
+                    if let Err(e) = self
+                        .worktrees
+                        .cleanup_worker_worktrees(Path::new(repo), run.id)
+                        .await
+                    {
+                        warn!(run_id = %run.id, error = %e, "failed to clean up worker worktrees after integration");
+                    }
+                }
+                eng.backend_worktree = None;
+                eng.frontend_worktree = None;
 
                 let next = WorkflowStage::QaRunner;
+                let eng_json = serde_json::to_value(&eng)?;
                 let updated = self
                     .persist_transition(
                         &run,
                         next,
                         WorkflowStatus::Running,
                         &company_state,
-                        engineering_state,
+                        Some(eng_json),
                     )
                     .await?;
                 self.emit_stage_changed(run.id, run.session_id, stage, next, company_state.retry_count)
                     .await?;
-                self.dispatch_stage(run.id, run.session_id, next, &company_state, None)
-                    .await?;
+                self.dispatch_stage(
+                    run.id,
+                    run.session_id,
+                    next,
+                    &company_state,
+                    Some(&eng),
+                    None,
+                )
+                .await?;
                 Ok(updated)
             }
             WorkflowStage::QaRunner => {
@@ -507,37 +693,36 @@ impl WorkflowEngine {
                         .unwrap_or_else(|| "QA checks failed".to_string());
                     company_state.qa_error_trace = Some(trace.clone());
 
+                    let existing_eng = engineering_state
+                        .as_ref()
+                        .and_then(|v| serde_json::from_value::<EngineeringState>(v.clone()).ok())
+                        .map(|mut e| {
+                            e.qa_error_trace = company_state.qa_error_trace.clone();
+                            e
+                        });
+
                     if company_state.retry_count < company_state.max_retries {
-                        let next = WorkflowStage::ArchitectAndCode;
-                        let updated = self
-                            .persist_transition(
-                                &run,
-                                next,
-                                WorkflowStatus::Running,
-                                &company_state,
-                                engineering_state,
-                            )
-                            .await?;
-                        self.emit_stage_changed(
-                            run.id,
-                            run.session_id,
-                            stage,
-                            next,
-                            company_state.retry_count,
+                        self.enter_architect_stage(
+                            &run,
+                            WorkflowStage::QaRunner,
+                            &mut company_state,
+                            existing_eng,
                         )
-                        .await?;
-                        self.dispatch_stage(run.id, run.session_id, next, &company_state, None)
-                            .await?;
-                        Ok(updated)
+                        .await
                     } else {
                         let next = WorkflowStage::HumanEscalation;
+                        let eng_json = existing_eng
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()?
+                            .or(engineering_state);
                         let updated = self
                             .persist_transition(
                                 &run,
                                 next,
                                 WorkflowStatus::WaitingHuman,
                                 &company_state,
-                                engineering_state,
+                                eng_json,
                             )
                             .await?;
                         let payload = serde_json::json!({
@@ -610,7 +795,7 @@ impl WorkflowEngine {
                 stage.as_str()
             )));
         }
-        if run.current_stage != stage.as_str() {
+        if !is_stage_active(&run.current_stage, stage) {
             return Err(WorkflowError::InvalidTransition(format!(
                 "run {run_id} is at stage {}, cannot fail {}",
                 run.current_stage,
@@ -776,6 +961,7 @@ impl WorkflowEngine {
 
         let mut company_state: CompanyState = serde_json::from_value(run.company_state.clone())?;
         let engineering_state = run.engineering_state.clone();
+        let existing_eng = parse_optional_engineering_state(engineering_state.as_ref())?;
 
         match (intr_kind, &decision) {
             (InterruptKind::PrdReview, ResumeDecision::PrdReview { approved, feedback }) => {
@@ -794,10 +980,16 @@ impl WorkflowEngine {
                 )
                 .await?;
 
-                let next = if *approved {
+                if *approved {
                     company_state.prd_status = PrdStatus::Approved;
                     company_state.human_feedback = feedback.clone();
-                    WorkflowStage::ArchitectAndCode
+                    self.enter_architect_stage(
+                        &run,
+                        current_stage,
+                        &mut company_state,
+                        existing_eng,
+                    )
+                    .await
                 } else {
                     company_state.prd_status = PrdStatus::Rejected;
                     company_state.human_feedback = Some(
@@ -808,29 +1000,28 @@ impl WorkflowEngine {
                             .unwrap_or("Please revise the PRD based on operator feedback.")
                             .to_string(),
                     );
-                    WorkflowStage::PrdPlanner
-                };
-
-                let updated = self
-                    .persist_transition(
-                        &run,
+                    let next = WorkflowStage::PrdPlanner;
+                    let updated = self
+                        .persist_transition(
+                            &run,
+                            next,
+                            WorkflowStatus::Running,
+                            &company_state,
+                            engineering_state,
+                        )
+                        .await?;
+                    self.emit_stage_changed(
+                        run.id,
+                        run.session_id,
+                        current_stage,
                         next,
-                        WorkflowStatus::Running,
-                        &company_state,
-                        engineering_state,
+                        company_state.retry_count,
                     )
                     .await?;
-                self.emit_stage_changed(
-                    run.id,
-                    run.session_id,
-                    current_stage,
-                    next,
-                    company_state.retry_count,
-                )
-                .await?;
-                self.dispatch_stage(run.id, run.session_id, next, &company_state, None)
-                    .await?;
-                Ok(updated)
+                    self.dispatch_stage(run.id, run.session_id, next, &company_state, None, None)
+                        .await?;
+                    Ok(updated)
+                }
             }
             (InterruptKind::QaEscalation, ResumeDecision::QaEscalation { action, guidance }) => {
                 let decision_json = serde_json::to_value(&decision)?;
@@ -858,27 +1049,13 @@ impl WorkflowEngine {
                         {
                             company_state.qa_error_trace = Some(g.to_string());
                         }
-                        let next = WorkflowStage::ArchitectAndCode;
-                        let updated = self
-                            .persist_transition(
-                                &run,
-                                next,
-                                WorkflowStatus::Running,
-                                &company_state,
-                                engineering_state,
-                            )
-                            .await?;
-                        self.emit_stage_changed(
-                            run.id,
-                            run.session_id,
+                        self.enter_architect_stage(
+                            &run,
                             current_stage,
-                            next,
-                            company_state.retry_count,
+                            &mut company_state,
+                            existing_eng,
                         )
-                        .await?;
-                        self.dispatch_stage(run.id, run.session_id, next, &company_state, None)
-                            .await?;
-                        Ok(updated)
+                        .await
                     }
                     QaEscalationAction::Abort => {
                         let next = WorkflowStage::Aborted;
@@ -955,16 +1132,15 @@ impl WorkflowEngine {
                         engineering_state,
                     )
                     .await?;
-                if current_stage.channel().is_some() {
-                    self.dispatch_stage(
-                        run.id,
-                        run.session_id,
-                        current_stage,
-                        &company_state,
-                        Some(("human_answer", serde_json::json!(trimmed))),
-                    )
-                    .await?;
-                }
+                self.dispatch_active_stage(
+                    run.id,
+                    run.session_id,
+                    current_stage,
+                    &company_state,
+                    existing_eng.as_ref(),
+                    Some(("human_answer", serde_json::json!(trimmed))),
+                )
+                .await?;
                 Ok(updated)
             }
             _ => Err(WorkflowError::InterruptMismatch {
@@ -978,7 +1154,8 @@ impl WorkflowEngine {
     ///
     /// Runs paused on `waiting_human` remain parked until an operator calls
     /// `/resume` (no duplicate events are fabricated). Runs stuck in `running`
-    /// have their current stage assignment re-dispatched.
+    /// have their current stage assignment re-dispatched (including unfinished
+    /// parallel branches during `architect_and_code`).
     pub async fn recover_on_startup(&self) -> Result<RecoveryReport, WorkflowError> {
         let active = self.store.list_active_workflow_runs().await?;
         let mut report = RecoveryReport::default();
@@ -1003,11 +1180,20 @@ impl WorkflowEngine {
                     );
                     continue;
                 };
-                if stage.channel().is_some() {
-                    let company_state: CompanyState =
-                        serde_json::from_value(run.company_state.clone())?;
-                    self.dispatch_stage(run.id, run.session_id, stage, &company_state, None)
-                        .await?;
+                let company_state: CompanyState =
+                    serde_json::from_value(run.company_state.clone())?;
+                let eng = parse_optional_engineering_state(run.engineering_state.as_ref())?;
+                if self
+                    .dispatch_active_stage(
+                        run.id,
+                        run.session_id,
+                        stage,
+                        &company_state,
+                        eng.as_ref(),
+                        None,
+                    )
+                    .await?
+                {
                     info!(
                         run_id = %run.id,
                         stage = stage.as_str(),
@@ -1019,6 +1205,178 @@ impl WorkflowEngine {
         }
 
         Ok(report)
+    }
+
+    async fn enter_architect_stage(
+        &self,
+        run: &WorkflowRunRecord,
+        from_stage: WorkflowStage,
+        company_state: &mut CompanyState,
+        existing_eng: Option<EngineeringState>,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        let mut eng = existing_eng.unwrap_or_else(|| EngineeringState {
+            prd_markdown: company_state.prd_markdown.clone(),
+            repo_branch: company_state.repo_branch.clone(),
+            architecture_spec: company_state.architecture_spec.clone(),
+            api_contract: company_state.api_contract.clone(),
+            qa_error_trace: company_state.qa_error_trace.clone(),
+            changed_files: company_state.changed_files.clone(),
+            ..Default::default()
+        });
+        eng.prd_markdown = company_state.prd_markdown.clone();
+        eng.qa_error_trace = company_state.qa_error_trace.clone();
+        eng.backend_summary = None;
+        eng.frontend_summary = None;
+        eng.backend_done = false;
+        eng.frontend_done = false;
+
+        if let Some(ref repo) = company_state.repo_path {
+            let repo_path = Path::new(repo);
+            if repo_path.exists() {
+                let handle = self
+                    .worktrees
+                    .ensure_integration_worktree(repo_path, &company_state.repo_branch, run.id)
+                    .await?;
+                eng.repo_branch = handle.branch;
+                eng.integration_worktree = Some(handle.path.to_string_lossy().into_owned());
+            } else {
+                warn!(
+                    run_id = %run.id,
+                    repo = %repo,
+                    "project repo_path does not exist on disk; skipping git worktree provisioning"
+                );
+            }
+        }
+
+        let next = WorkflowStage::Architect;
+        let eng_json = serde_json::to_value(&eng)?;
+        let updated = self
+            .persist_transition(
+                run,
+                next,
+                WorkflowStatus::Running,
+                company_state,
+                Some(eng_json),
+            )
+            .await?;
+        self.emit_stage_changed(
+            run.id,
+            run.session_id,
+            from_stage,
+            next,
+            company_state.retry_count,
+        )
+        .await?;
+        self.dispatch_stage(
+            run.id,
+            run.session_id,
+            next,
+            company_state,
+            Some(&eng),
+            None,
+        )
+        .await?;
+        Ok(updated)
+    }
+
+    async fn complete_engineering_worker(
+        &self,
+        run: &WorkflowRunRecord,
+        stage: WorkflowStage,
+        output: &serde_json::Value,
+        company_state: &mut CompanyState,
+        mut eng: EngineeringState,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        let summary = non_empty_str(output, "summary");
+        match stage {
+            WorkflowStage::BackendDev => {
+                if eng.backend_done {
+                    return Err(WorkflowError::InvalidTransition(format!(
+                        "run {} backend_dev already completed",
+                        run.id
+                    )));
+                }
+                eng.backend_done = true;
+                eng.backend_summary = summary;
+            }
+            WorkflowStage::FrontendDev => {
+                if eng.frontend_done {
+                    return Err(WorkflowError::InvalidTransition(format!(
+                        "run {} frontend_dev already completed",
+                        run.id
+                    )));
+                }
+                eng.frontend_done = true;
+                eng.frontend_summary = summary;
+            }
+            _ => {
+                return Err(WorkflowError::InvalidTransition(format!(
+                    "expected backend_dev or frontend_dev, got {}",
+                    stage.as_str()
+                )));
+            }
+        }
+
+        if let Some(files) = extract_string_list(output, "changed_files") {
+            company_state.append_changed_files(files.clone());
+            eng.append_changed_files(files);
+        }
+
+        let eng_json = serde_json::to_value(&eng)?;
+        if eng.backend_done && eng.frontend_done {
+            let next = WorkflowStage::Integrator;
+            let updated = self
+                .persist_transition(
+                    run,
+                    next,
+                    WorkflowStatus::Running,
+                    company_state,
+                    Some(eng_json),
+                )
+                .await?;
+            self.emit_stage_changed(
+                run.id,
+                run.session_id,
+                stage,
+                next,
+                company_state.retry_count,
+            )
+            .await?;
+            self.dispatch_stage(
+                run.id,
+                run.session_id,
+                next,
+                company_state,
+                Some(&eng),
+                None,
+            )
+            .await?;
+            Ok(updated)
+        } else {
+            let waiting_on = if !eng.backend_done {
+                WorkflowStage::BackendDev
+            } else {
+                WorkflowStage::FrontendDev
+            };
+            let updated = self
+                .persist_transition(
+                    run,
+                    waiting_on,
+                    WorkflowStatus::Running,
+                    company_state,
+                    Some(eng_json),
+                )
+                .await?;
+            self.emit_stage_changed(
+                run.id,
+                run.session_id,
+                stage,
+                waiting_on,
+                company_state.retry_count,
+            )
+            .await?;
+            Ok(updated)
+        }
     }
 
     async fn resolve_or_conflict(
@@ -1099,18 +1457,67 @@ impl WorkflowEngine {
         .await
     }
 
+    async fn dispatch_active_stage(
+        &self,
+        run_id: Uuid,
+        session_id: Uuid,
+        stage: WorkflowStage,
+        company_state: &CompanyState,
+        eng: Option<&EngineeringState>,
+        extra: Option<(&str, serde_json::Value)>,
+    ) -> Result<bool, WorkflowError> {
+        if stage == WorkflowStage::ArchitectAndCode {
+            let mut dispatched = false;
+            if let Some(e) = eng {
+                if !e.backend_done {
+                    self.dispatch_stage(
+                        run_id,
+                        session_id,
+                        WorkflowStage::BackendDev,
+                        company_state,
+                        Some(e),
+                        extra.clone(),
+                    )
+                    .await?;
+                    dispatched = true;
+                }
+                if !e.frontend_done {
+                    self.dispatch_stage(
+                        run_id,
+                        session_id,
+                        WorkflowStage::FrontendDev,
+                        company_state,
+                        Some(e),
+                        extra,
+                    )
+                    .await?;
+                    dispatched = true;
+                }
+            }
+            return Ok(dispatched);
+        }
+
+        if stage.channel().is_some() {
+            self.dispatch_stage(run_id, session_id, stage, company_state, eng, extra)
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn dispatch_stage(
         &self,
         run_id: Uuid,
         session_id: Uuid,
         stage: WorkflowStage,
         company_state: &CompanyState,
+        eng: Option<&EngineeringState>,
         extra: Option<(&str, serde_json::Value)>,
     ) -> Result<(), WorkflowError> {
         let Some(channel) = stage.channel() else {
             return Ok(());
         };
-        let input = build_stage_input(stage, company_state, extra);
+        let input = build_stage_input(stage, company_state, eng, extra);
         self.emit(
             channel,
             session_id,
@@ -1160,6 +1567,66 @@ pub async fn run_command_listener(state: Arc<AppState>) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_stage_active(current_stage: &str, candidate: WorkflowStage) -> bool {
+    match (candidate, current_stage) {
+        (WorkflowStage::BackendDev, "architect_and_code" | "backend_dev") => true,
+        (WorkflowStage::FrontendDev, "architect_and_code" | "frontend_dev") => true,
+        _ => current_stage == candidate.as_str(),
+    }
+}
+
+fn short_run_id(run_id: Uuid) -> String {
+    let hex = run_id.simple().to_string();
+    hex[..8].to_string()
+}
+
+fn extract_string_list(obj: &serde_json::Value, key: &str) -> Option<Vec<String>> {
+    let arr = obj.get(key)?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+fn parse_optional_engineering_state(
+    raw: Option<&serde_json::Value>,
+) -> Result<Option<EngineeringState>, WorkflowError> {
+    match raw {
+        Some(v) => Ok(Some(serde_json::from_value(v.clone())?)),
+        None => Ok(None),
+    }
+}
+
+fn parse_engineering_state(
+    raw: Option<&serde_json::Value>,
+    company: &CompanyState,
+) -> Result<EngineeringState, WorkflowError> {
+    if let Some(eng) = parse_optional_engineering_state(raw)? {
+        return Ok(eng);
+    }
+    Ok(EngineeringState {
+        prd_markdown: company.prd_markdown.clone(),
+        repo_branch: company.repo_branch.clone(),
+        architecture_spec: company.architecture_spec.clone(),
+        api_contract: company.api_contract.clone(),
+        qa_error_trace: company.qa_error_trace.clone(),
+        changed_files: company.changed_files.clone(),
+        ..Default::default()
+    })
+}
+
+fn workspace_root_for_stage(stage: WorkflowStage, eng: &EngineeringState) -> Option<&str> {
+    match stage {
+        WorkflowStage::Architect | WorkflowStage::Integrator | WorkflowStage::QaRunner => {
+            eng.integration_worktree.as_deref()
+        }
+        WorkflowStage::BackendDev => eng.backend_worktree.as_deref(),
+        WorkflowStage::FrontendDev => eng.frontend_worktree.as_deref(),
+        _ => None,
+    }
+}
+
 fn non_empty_str(obj: &serde_json::Value, key: &str) -> Option<String> {
     obj.get(key)
         .and_then(|v| v.as_str())
@@ -1192,6 +1659,7 @@ fn decision_kind_name(decision: &ResumeDecision) -> &'static str {
 fn build_stage_input(
     stage: WorkflowStage,
     state: &CompanyState,
+    eng: Option<&EngineeringState>,
     extra: Option<(&str, serde_json::Value)>,
 ) -> serde_json::Value {
     let mut map = serde_json::Map::new();
@@ -1237,6 +1705,39 @@ fn build_stage_input(
     map.insert("repo_branch".into(), serde_json::json!(state.repo_branch));
     map.insert("retry_count".into(), serde_json::json!(state.retry_count));
     map.insert("max_retries".into(), serde_json::json!(state.max_retries));
+
+    if let Some(e) = eng {
+        if let Some(ws) = workspace_root_for_stage(stage, e) {
+            map.insert("workspace_root".into(), serde_json::json!(ws));
+        }
+        map.insert("integration_branch".into(), serde_json::json!(e.repo_branch));
+        if let Some(wt) = &e.integration_worktree {
+            map.insert("integration_worktree".into(), serde_json::json!(wt));
+        }
+        if let Some(bb) = &e.backend_branch {
+            map.insert("backend_branch".into(), serde_json::json!(bb));
+            if stage == WorkflowStage::BackendDev {
+                map.insert("branch".into(), serde_json::json!(bb));
+            }
+        }
+        if let Some(fb) = &e.frontend_branch {
+            map.insert("frontend_branch".into(), serde_json::json!(fb));
+            if stage == WorkflowStage::FrontendDev {
+                map.insert("branch".into(), serde_json::json!(fb));
+            }
+        }
+        if let Some(bs) = &e.backend_summary {
+            map.insert("backend_summary".into(), serde_json::json!(bs));
+        }
+        if let Some(fs) = &e.frontend_summary {
+            map.insert("frontend_summary".into(), serde_json::json!(fs));
+        }
+        map.insert(
+            "bugfix_target".into(),
+            serde_json::json!(e.bugfix_target.as_str()),
+        );
+    }
+
     if let Some((k, v)) = extra {
         map.insert(k.to_string(), v);
     }
