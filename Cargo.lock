@@ -453,6 +453,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "council-knowledge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "council-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "council-orchestrator"
 version = "0.1.0"
 dependencies = [

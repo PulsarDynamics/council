@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/council-core",
     "crates/council-store",
+    "crates/council-knowledge",
     "crates/council-orchestrator",
     "crates/council-agent",
 ]
@@ -17,6 +18,7 @@ rust-version = "1.82"
 # Internal
 council-core = { path = "crates/council-core" }
 council-store = { path = "crates/council-store" }
+council-knowledge = { path = "crates/council-knowledge" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -38,6 +40,9 @@ tokio = { version = "1", features = ["full"] }
 
 # Postgres
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros", "derive"] }
+
+# Hashing (knowledge deduplication)
+sha2 = "0.10"
 
 # HTTP / WS (orchestrator)
 axum = { version = "0.7", features = ["ws"] }
