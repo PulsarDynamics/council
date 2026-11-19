@@ -119,22 +119,32 @@ Adding an agent = drop a TOML file in `agents/` (or `examples/agents/`). **No co
 ### TOML schema (sketch — see `docs/AGENT_SCHEMA.md` for full)
 
 ```toml
-[agent]
-name = "designer"          # MUST match filename stem. Case-sensitive!
+name = "designer"          # MUST match filename stem. Case-sensitive! (Top-level key, no [agent] header)
 subscribes = ["plan"]      # channels to listen on
 publishes = ["spec"]       # channels to publish to
 
 [model]
-provider = "openai"        # openai | openrouter | ollama | azure
+provider = "openai"        # openai | openai-responses | anthropic | custom via providers.toml
 name = "gpt-4o"
 temperature = 0.3
 
 [prompt]
 system = "..."             # the system prompt
-template = "..."           # how to render incoming messages
+template = "..."           # optional wrapper with {{content}} / {{session_id}}
 
 [tools]
 allowed = ["read_file", "search_code", "ask_user"]
+
+# Optional — isolate `run_command` inside an ephemeral hardened Docker container
+[sandbox]
+enabled = true
+image = "rust:1.82-bookworm"
+network = "none"
+memory_mb = 2048
+cpus = 2.0
+pids_limit = 256
+timeout_secs = 120
+read_only_root = true
 ```
 
 ### Gotchas (learned the hard way)
