@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod bus;
 mod control;
 mod llm;
+mod sandbox;
 mod session;
 mod tools;
 mod tools_git;
@@ -49,18 +50,24 @@ struct AgentState {
 
 pub async fn run(config_path: &Path) -> Result<()> {
     let spec = load_spec(config_path)?;
+    let sandbox_summary = spec
+        .effective_sandbox()
+        .map(|s| format!("{} (network={})", s.image, s.network.as_docker_arg()))
+        .unwrap_or_else(|| "disabled".to_string());
     info!(
         agent = %spec.name,
         subscribes = ?spec.subscribes,
         publishes = ?spec.publishes,
         provider = %spec.model.provider,
         model = %spec.model.name,
+        sandbox_enabled = spec.effective_sandbox().is_some(),
         "Council agent loaded"
     );
     println!("council-agent v{} — agent: {}", env!("CARGO_PKG_VERSION"), spec.name);
     println!("  subscribes: {}", spec.subscribes.join(", "));
     println!("  publishes:  {}", spec.publishes.join(", "));
     println!("  provider:   {} ({})", spec.model.name, spec.model.provider);
+    println!("  sandbox:    {sandbox_summary}");
     println!("  tools:      {}", spec.tools.allowed.iter().cloned().collect::<Vec<_>>().join(", "));
     println!();
     println!("(LLM loop running. Swap providers via POST /api/control/swap.)");
@@ -89,7 +96,13 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let knowledge = Arc::new(council_knowledge::KnowledgeService::from_env(
         pg_store.clone(),
     ));
-    let all_tools = builtin_tools(publisher.clone(), board_store, knowledge, pg_store);
+    let all_tools = builtin_tools(
+        publisher.clone(),
+        board_store,
+        knowledge,
+        pg_store,
+        spec.sandbox.clone(),
+    );
     let tools = filter_tools(all_tools, &spec.tools.allowed);
 
     let registry = ProviderRegistry::new();

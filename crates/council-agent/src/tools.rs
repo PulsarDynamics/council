@@ -331,7 +331,18 @@ impl Tool for ListDirTool {
 
 // ---------------- run_command ----------------
 
-pub struct RunCommandTool;
+/// Execute shell commands inside an optional Docker sandbox (`[sandbox]`) or on the host.
+pub struct RunCommandTool {
+    /// Per-agent container isolation policy from TOML.
+    pub sandbox: Option<council_core::SandboxConfig>,
+}
+
+impl RunCommandTool {
+    /// Construct a `run_command` tool with optional sandbox policy.
+    pub fn new(sandbox: Option<council_core::SandboxConfig>) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for RunCommandTool {
@@ -339,7 +350,7 @@ impl Tool for RunCommandTool {
         "run_command"
     }
     fn description(&self) -> &str {
-        "Run a shell command. Returns stdout, stderr, and exit code. 30s timeout."
+        "Run a shell command (inside an isolated Docker sandbox when [sandbox].enabled = true, or on the host). Returns stdout, stderr, exit_code, and sandboxed."
     }
     fn schema(&self) -> Value {
         json!({
@@ -347,69 +358,92 @@ impl Tool for RunCommandTool {
             "properties": {
                 "command": { "type": "string", "description": "The full command line." },
                 "cwd": { "type": "string", "description": "Optional working directory (jailed inside workspace_root when set)." },
-                "timeout_ms": { "type": "integer", "description": "Optional timeout override." }
+                "timeout_ms": { "type": "integer", "description": "Optional timeout override in milliseconds." }
             },
             "required": ["command"]
         })
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        use crate::sandbox::{
+            run_host_command, SandboxRunner, DEFAULT_HOST_TIMEOUT_MS, MAX_HOST_TIMEOUT_MS,
+        };
+
         let cmd = args
             .get("command")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing 'command'".to_string())?;
-        let timeout_ms = args
-            .get("timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30_000);
+        let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
         let cwd_opt = args
             .get("cwd")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg(cmd);
-        if ctx.workspace_root.is_some() {
+        let (mount_root, rel_opt, host_workdir) = if let Some(root) = &ctx.workspace_root {
             let workdir = resolve_workspace_path(cwd_opt.unwrap_or("."), ctx)?;
-            command.current_dir(workdir);
-        } else if let Some(cwd) = cwd_opt {
-            command.current_dir(cwd);
-        }
-
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn: {e}"))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let mut out_buf = String::new();
-        let mut err_buf = String::new();
-        if let Some(s) = stdout {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                out_buf.push_str(&line);
-                out_buf.push('\n');
+            if !workdir.is_dir() {
+                return Err(format!(
+                    "working directory {} does not exist or is not a directory",
+                    workdir.display()
+                ));
             }
-        }
-        if let Some(s) = stderr {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                err_buf.push_str(&line);
-                err_buf.push('\n');
+            let canon_root = std::fs::canonicalize(root)
+                .map_err(|e| format!("workspace_root {}: {e}", root.display()))?;
+            let rel = workdir
+                .strip_prefix(&canon_root)
+                .map_err(|_| format!("cwd {:?} escapes workspace_root", cwd_opt.unwrap_or(".")))?;
+            let rel_opt = (!rel.as_os_str().is_empty()).then_some(rel.to_path_buf());
+            (Some(canon_root), rel_opt, Some(workdir))
+        } else {
+            let host_dir = cwd_opt.map(PathBuf::from);
+            if let Some(ref dir) = host_dir {
+                if !dir.is_dir() {
+                    return Err(format!(
+                        "working directory {} does not exist or is not a directory",
+                        dir.display()
+                    ));
+                }
             }
-        }
-        let res = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait()).await;
-        let code = match res {
-            Ok(Ok(s)) => s.code(),
-            Ok(Err(e)) => return Err(format!("wait: {e}")),
-            Err(_) => return Err(format!("timeout after {timeout_ms}ms")),
+            (None, None, host_dir)
         };
-        Ok(json!({
-            "stdout": out_buf,
-            "stderr": err_buf,
-            "exit_code": code,
-        }))
+
+        let out = match &self.sandbox {
+            Some(cfg) if cfg.enabled => {
+                let target_root = match mount_root {
+                    Some(root) => root,
+                    None => match &host_workdir {
+                        Some(dir) => std::fs::canonicalize(dir)
+                            .map_err(|e| format!("cwd {}: {e}", dir.display()))?,
+                        None => std::env::current_dir()
+                            .map_err(|e| format!("current_dir: {e}"))?,
+                    },
+                };
+                SandboxRunner::new(cfg.clone())
+                    .run(&target_root, rel_opt.as_deref(), cmd, timeout_ms)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            _ => {
+                let effective_ms = timeout_ms
+                    .unwrap_or(DEFAULT_HOST_TIMEOUT_MS)
+                    .clamp(1, MAX_HOST_TIMEOUT_MS);
+                run_host_command(host_workdir.as_deref(), cmd, effective_ms)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+        };
+
+        let mut payload = json!({
+            "stdout": out.stdout,
+            "stderr": out.stderr,
+            "exit_code": out.exit_code,
+            "sandboxed": out.sandboxed,
+            "truncated": out.truncated,
+        });
+        if let Some(image) = out.container_image {
+            payload["image"] = json!(image);
+        }
+        Ok(payload)
     }
 }
 
@@ -1057,6 +1091,7 @@ pub fn builtin_tools(
     store: BoardStore,
     knowledge: Arc<council_knowledge::KnowledgeService>,
     pg_store: Option<council_store::PgStore>,
+    sandbox: Option<council_core::SandboxConfig>,
 ) -> Vec<Arc<dyn Tool>> {
     use crate::tools_git::{GitCommitTool, GitDiffTool, GitLogTool, GitMergeTool, GitStatusTool};
     use crate::tools_kb::{KbGetDocumentTool, KbIngestTool, KbListSourcesTool, KbSearchTool};
@@ -1073,7 +1108,7 @@ pub fn builtin_tools(
         Arc::new(WriteFileTool { publisher: publisher.clone() }),
         Arc::new(EditFileTool { publisher: publisher.clone() }),
         Arc::new(ListDirTool),
-        Arc::new(RunCommandTool),
+        Arc::new(RunCommandTool::new(sandbox)),
         Arc::new(DelegateToTool {
             publisher: publisher.clone(),
             target_channel: "goal".into(),
@@ -1239,12 +1274,13 @@ mod tests {
             .unwrap()
             .contains("hello council"));
 
-        let runner = RunCommandTool;
+        let runner = RunCommandTool::new(None);
         let cmd_out = runner
             .execute(json!({ "command": "pwd" }), &ctx)
             .await
             .unwrap();
         let canon_root = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(cmd_out["sandboxed"], false);
         assert_eq!(
             cmd_out["stdout"].as_str().unwrap().trim(),
             canon_root.to_str().unwrap()
@@ -1268,7 +1304,7 @@ mod tests {
         let writer = WriteFileTool {
             publisher: Arc::new(NullPublisher),
         };
-        let runner = RunCommandTool;
+        let runner = RunCommandTool::new(None);
 
         let err_rel = reader
             .execute(json!({ "path": "../outside/secret.txt" }), &ctx)
@@ -1337,5 +1373,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn run_command_host_timeout_returns_error_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = jailed_ctx(dir.path());
+        let runner = RunCommandTool::new(None);
+        let start = std::time::Instant::now();
+        let err = runner
+            .execute(json!({ "command": "sleep 30", "timeout_ms": 250 }), &ctx)
+            .await
+            .expect_err("hung command should fail with timeout");
+        assert!(err.contains("timed out after 250ms"), "got: {err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "host timeout took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn live_run_command_tool_runs_in_docker_sandbox_with_jailed_sub_cwd() {
+        let Some(image) = crate::sandbox::detect_cached_posix_image().await else {
+            eprintln!(
+                "skipping live RunCommandTool Docker test (Docker unreachable or no cached POSIX image)"
+            );
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+        let ctx = jailed_ctx(dir.path());
+        let runner = RunCommandTool::new(Some(council_core::SandboxConfig {
+            enabled: true,
+            image: image.clone(),
+            timeout_secs: 30,
+            ..Default::default()
+        }));
+
+        let out = runner
+            .execute(json!({ "command": "pwd", "cwd": "nested" }), &ctx)
+            .await
+            .expect("sandboxed run_command must succeed");
+        assert_eq!(out["sandboxed"], true);
+        assert_eq!(out["image"], image);
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(out["stdout"].as_str().unwrap().trim(), "/workspace/nested");
+
+        let escape_err = runner
+            .execute(json!({ "command": "pwd", "cwd": "../outside" }), &ctx)
+            .await
+            .expect_err("escaping cwd must still be rejected before container launch");
+        assert!(escape_err.contains("escapes workspace_root"), "got: {escape_err}");
     }
 }
