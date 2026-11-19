@@ -16,6 +16,8 @@ export interface AgentDto {
 	model: string;
 	provider: string;
 	tools: string[];
+	sandbox_enabled?: boolean;
+	sandbox_image?: string;
 }
 
 export async function listAgents(): Promise<AgentDto[]> {

@@ -16,7 +16,9 @@ pub mod task;
 pub mod tool;
 pub mod workflow;
 
-pub use agent::{AgentSpec, ModelConfig, PromptConfig, ToolsConfig};
+pub use agent::{
+    AgentSpec, ModelConfig, PromptConfig, SandboxConfig, SandboxNetwork, ToolsConfig,
+};
 pub use board_store::{BoardError, BoardStore};
 pub use bus::{
     channels, EventEnvelope, EVENTS_CHANNEL, TASKS_COMMANDS_CHANNEL,

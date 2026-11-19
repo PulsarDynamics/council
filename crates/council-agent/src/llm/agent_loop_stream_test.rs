@@ -112,6 +112,7 @@ fn planner_spec() -> AgentSpec {
         tools: ToolsConfig {
             allowed: BTreeSet::new(),
         },
+        sandbox: None,
     }
 }
 

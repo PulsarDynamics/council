@@ -51,10 +51,14 @@ pub struct AgentDto {
     pub model: String,
     pub provider: String,
     pub tools: Vec<String>,
+    pub sandbox_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_image: Option<String>,
 }
 
 impl From<&council_core::AgentSpec> for AgentDto {
     fn from(spec: &council_core::AgentSpec) -> Self {
+        let active_sandbox = spec.effective_sandbox();
         Self {
             name: spec.name.clone(),
             subscribes: spec.subscribes.clone(),
@@ -62,6 +66,8 @@ impl From<&council_core::AgentSpec> for AgentDto {
             model: spec.model.name.clone(),
             provider: spec.model.provider.clone(),
             tools: spec.tools.allowed.iter().cloned().collect(),
+            sandbox_enabled: active_sandbox.is_some(),
+            sandbox_image: active_sandbox.map(|s| s.image.clone()),
         }
     }
 }
@@ -1130,7 +1136,7 @@ pub fn workflow_router(engine: Arc<WorkflowEngine>) -> axum::Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use council_core::{AgentSpec, ModelConfig, PromptConfig, ToolsConfig};
+    use council_core::{AgentSpec, ModelConfig, PromptConfig, SandboxConfig, ToolsConfig};
     use std::collections::BTreeSet;
 
     #[test]
@@ -1138,7 +1144,7 @@ mod tests {
         let mut allowed = BTreeSet::new();
         allowed.insert("read_file".to_string());
         allowed.insert("list_dir".to_string());
-        let spec = AgentSpec {
+        let mut spec = AgentSpec {
             name: "planner".into(),
             subscribes: vec!["goal".into()],
             publishes: vec!["plan".into(), "broadcast".into()],
@@ -1152,6 +1158,7 @@ mod tests {
                 template: None,
             },
             tools: ToolsConfig { allowed },
+            sandbox: None,
         };
         let dto = AgentDto::from(&spec);
         assert_eq!(dto.name, "planner");
@@ -1160,6 +1167,20 @@ mod tests {
         assert_eq!(dto.provider, "openai");
         assert_eq!(dto.model, "gpt-4o");
         assert_eq!(dto.tools, vec!["list_dir", "read_file"]);
+        assert!(!dto.sandbox_enabled);
+        assert!(dto.sandbox_image.is_none());
+
+        spec.sandbox = Some(SandboxConfig {
+            enabled: true,
+            image: "rust:1.82-bookworm".into(),
+            ..Default::default()
+        });
+        let sandboxed_dto = AgentDto::from(&spec);
+        assert!(sandboxed_dto.sandbox_enabled);
+        assert_eq!(
+            sandboxed_dto.sandbox_image.as_deref(),
+            Some("rust:1.82-bookworm")
+        );
     }
 
     #[test]
