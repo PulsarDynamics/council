@@ -12,11 +12,13 @@ use uuid::Uuid;
 
 pub mod error;
 pub mod models;
+mod workflow_repo;
 
 pub use error::StoreError;
 pub use models::{
-    ArtifactRecord, HumanInterruptRecord, KnowledgeDocument, NewProject, Project,
-    UpsertKnowledgeDocument, WorkflowCheckpointRecord, WorkflowRunRecord,
+    ArtifactRecord, HumanInterruptRecord, KnowledgeDocument, NewArtifact, NewHumanInterrupt,
+    NewProject, NewWorkflowRun, Project, UpdateWorkflowRun, UpsertKnowledgeDocument,
+    WorkflowCheckpointRecord, WorkflowRunRecord,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

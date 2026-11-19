@@ -76,6 +76,30 @@ pub struct WorkflowRunRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Parameters for creating a new [`WorkflowRunRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewWorkflowRun {
+    pub id: Option<Uuid>,
+    pub project_id: Uuid,
+    pub session_id: Uuid,
+    pub template: String,
+    pub current_stage: String,
+    pub status: String,
+    pub company_state: serde_json::Value,
+    pub engineering_state: Option<serde_json::Value>,
+    pub max_retries: i32,
+}
+
+/// Fields updated when advancing a [`WorkflowRunRecord`] through stages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateWorkflowRun {
+    pub current_stage: String,
+    pub status: String,
+    pub company_state: serde_json::Value,
+    pub engineering_state: Option<serde_json::Value>,
+    pub retry_count: i32,
+}
+
 /// Ordered state snapshot recorded at each workflow stage transition.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct WorkflowCheckpointRecord {
@@ -101,6 +125,16 @@ pub struct HumanInterruptRecord {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
+/// Parameters for creating a pending [`HumanInterruptRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewHumanInterrupt {
+    pub id: Option<Uuid>,
+    pub run_id: Uuid,
+    pub session_id: Uuid,
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
 /// Versioned Markdown/spec artifact produced by an agent during a workflow run.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ArtifactRecord {
@@ -112,4 +146,15 @@ pub struct ArtifactRecord {
     pub content_md: String,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
+}
+
+/// Parameters for inserting a new versioned [`ArtifactRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewArtifact {
+    pub id: Option<Uuid>,
+    pub run_id: Uuid,
+    pub kind: String,
+    pub title: String,
+    pub content_md: String,
+    pub created_by: String,
 }
