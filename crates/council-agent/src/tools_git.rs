@@ -8,6 +8,7 @@
 //! (e.g. the path is not a git repo) is NOT a tool error — we surface the
 //! `stderr` and `exit_code` to the LLM so it can decide what to do.
 
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -101,6 +102,21 @@ where
     Some(buf)
 }
 
+fn resolve_git_repo_path(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    let raw = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.workspace_root.as_ref().map(|_| "."))
+        .ok_or_else(|| "missing 'path'".to_string())?;
+    let resolved = crate::tools::resolve_workspace_path(raw, ctx)?;
+    resolved
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("non-utf8 path: {}", resolved.display()))
+}
+
 // ---------------- git_status ----------------
 
 pub struct GitStatusTool;
@@ -122,19 +138,15 @@ impl Tool for GitStatusTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the git repository (or any directory inside one)."
+                    "description": "Path to the git repository (defaults to '.' inside workspace_root when set)."
                 }
-            },
-            "required": ["path"]
+            }
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
-        let path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing 'path'".to_string())?;
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let path = resolve_git_repo_path(&args, ctx)?;
         info!(path, "git_status");
-        run_git(path, &["status", "--porcelain"], None).await
+        run_git(&path, &["status", "--porcelain"], None).await
     }
 }
 
@@ -161,21 +173,17 @@ impl Tool for GitDiffTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the git repository."
+                    "description": "Path to the git repository (defaults to '.' inside workspace_root when set)."
                 },
                 "staged": {
                     "type": "boolean",
                     "description": "If true, show the staged diff (`--cached`). Default false."
                 }
-            },
-            "required": ["path"]
+            }
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
-        let path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing 'path'".to_string())?;
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let path = resolve_git_repo_path(&args, ctx)?;
         let staged = args
             .get("staged")
             .and_then(|v| v.as_bool())
@@ -186,7 +194,7 @@ impl Tool for GitDiffTool {
         } else {
             vec!["diff"]
         };
-        run_git(path, &git_args, Some(DIFF_MAX_BYTES)).await
+        run_git(&path, &git_args, Some(DIFF_MAX_BYTES)).await
     }
 }
 
@@ -210,22 +218,18 @@ impl Tool for GitLogTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the git repository."
+                    "description": "Path to the git repository (defaults to '.' inside workspace_root when set)."
                 },
                 "max_count": {
                     "type": "integer",
                     "description": "How many commits to show. Default 10.",
                     "minimum": 1
                 }
-            },
-            "required": ["path"]
+            }
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
-        let path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing 'path'".to_string())?;
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let path = resolve_git_repo_path(&args, ctx)?;
         let max = args
             .get("max_count")
             .and_then(|v| v.as_u64())
@@ -235,7 +239,7 @@ impl Tool for GitLogTool {
         let max = max.min(10_000);
         let n = max.to_string();
         info!(path, max, "git_log");
-        run_git(path, &["log", "--oneline", "-n", &n], None).await
+        run_git(&path, &["log", "--oneline", "-n", &n], None).await
     }
 }
 
@@ -262,7 +266,7 @@ impl Tool for GitCommitTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the git repository."
+                    "description": "Path to the git repository (defaults to '.' inside workspace_root when set)."
                 },
                 "message": {
                     "type": "string",
@@ -278,14 +282,11 @@ impl Tool for GitCommitTool {
                     "description": "If true, pass --no-verify to skip pre-commit/commit-msg hooks. Default false."
                 }
             },
-            "required": ["path", "message", "paths"]
+            "required": ["message", "paths"]
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
-        let path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing 'path'".to_string())?;
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let path = resolve_git_repo_path(&args, ctx)?;
         let message = args
             .get("message")
             .and_then(|v| v.as_str())
@@ -300,6 +301,16 @@ impl Tool for GitCommitTool {
         if paths.is_empty() {
             return Err("git_commit: 'paths' must contain at least one path".to_string());
         }
+        if ctx.workspace_root.is_some() {
+            for p in &paths {
+                if Path::new(p).is_absolute() {
+                    return Err(format!(
+                        "git_commit: path {p:?} escapes workspace_root (must be repo-relative)"
+                    ));
+                }
+                let _ = crate::tools::resolve_workspace_path(p, ctx)?;
+            }
+        }
         let no_verify = args
             .get("no_verify")
             .and_then(|v| v.as_bool())
@@ -307,7 +318,7 @@ impl Tool for GitCommitTool {
 
         // Stage first. If add fails, return early — we never want a
         // half-staged repo with a confusing partial error.
-        let mut add_args: Vec<String> = vec!["-C".to_string(), path.to_string(), "add".to_string()];
+        let mut add_args: Vec<String> = vec!["-C".to_string(), path.clone(), "add".to_string()];
         add_args.extend(paths.iter().cloned());
         let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
         let add_result = run_git_raw(&add_refs).await?;
@@ -319,7 +330,7 @@ impl Tool for GitCommitTool {
         // --no-verify flag is optional.
         let mut commit_args: Vec<String> = vec![
             "-C".to_string(),
-            path.to_string(),
+            path.clone(),
             "commit".to_string(),
             "-m".to_string(),
             message.to_string(),
@@ -330,6 +341,117 @@ impl Tool for GitCommitTool {
         let commit_refs: Vec<&str> = commit_args.iter().map(String::as_str).collect();
         info!(path, paths = paths.len(), no_verify, "git_commit");
         run_git_raw(&commit_refs).await
+    }
+}
+
+// ---------------- git_merge ----------------
+
+/// Merge a branch into the active integration worktree (`--no-edit`), reporting
+/// any conflicted files and optionally aborting on conflict.
+pub struct GitMergeTool;
+
+#[async_trait]
+impl Tool for GitMergeTool {
+    fn name(&self) -> &str {
+        "git_merge"
+    }
+
+    fn description(&self) -> &str {
+        "Merge `branch` into the current HEAD of the git worktree at `path` (defaulting to '.' \
+         inside `workspace_root`). Always passes `--no-edit` to avoid interactive prompts. \
+         Returns `{ stdout, stderr, exit_code, merged, conflicts, aborted }`."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the git repository/worktree (defaults to '.' inside workspace_root)."
+                },
+                "branch": {
+                    "type": "string",
+                    "description": "Source branch to merge into the current HEAD."
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional merge commit message."
+                },
+                "no_ff": {
+                    "type": "boolean",
+                    "description": "Create a merge commit even when fast-forward is possible (default true)."
+                },
+                "abort_on_conflict": {
+                    "type": "boolean",
+                    "description": "Run `git merge --abort` automatically if conflicts occur (default false)."
+                }
+            },
+            "required": ["branch"]
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let path = resolve_git_repo_path(&args, ctx)?;
+        let branch = args
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing or empty 'branch'".to_string())?;
+        if branch.starts_with('-') {
+            return Err(format!("invalid branch name {branch:?}"));
+        }
+
+        let message = args
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Merge branch '{branch}'"));
+        let no_ff = args.get("no_ff").and_then(|v| v.as_bool()).unwrap_or(true);
+        let abort_on_conflict = args
+            .get("abort_on_conflict")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut argv: Vec<&str> = vec!["-C", &path, "merge", "--no-edit"];
+        if no_ff {
+            argv.push("--no-ff");
+        }
+        argv.extend(["-m", &message, branch]);
+
+        info!(path, branch, no_ff, abort_on_conflict, "git_merge");
+        let mut res = run_git_raw(&argv).await?;
+        let merged = res["exit_code"].as_i64() == Some(0);
+        if merged {
+            res["merged"] = json!(true);
+            res["conflicts"] = json!([]);
+            res["aborted"] = json!(false);
+            return Ok(res);
+        }
+
+        let diff_out = run_git(&path, &["diff", "--name-only", "--diff-filter=U"], None).await?;
+        let conflicts: Vec<String> = diff_out["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        let mut aborted = false;
+        if abort_on_conflict && !conflicts.is_empty() {
+            let abort_res = run_git_raw(&["-C", &path, "merge", "--abort"]).await?;
+            aborted = abort_res["exit_code"].as_i64() == Some(0);
+        }
+
+        res["merged"] = json!(false);
+        res["conflicts"] = json!(conflicts);
+        res["aborted"] = json!(aborted);
+        Ok(res)
     }
 }
 
@@ -690,5 +812,122 @@ mod tests {
         // We don't care what git says about a too-large number, just that
         // the call didn't time out and we got an answer.
         assert!(out["exit_code"].is_i64() || out["exit_code"].is_null());
+    }
+
+    #[tokio::test]
+    async fn git_merge_merges_clean_branch() {
+        let (dir, path) = make_repo();
+        let repo = dir.path();
+
+        run_cli(&["-C", &path, "checkout", "-b", "feature/backend"]);
+        let rel = write_file(repo, "api.rs", "pub fn health() {}\n");
+        run_cli(&["-C", &path, "add", &rel]);
+        run_cli(&["-C", &path, "commit", "-q", "-m", "add api"]);
+        run_cli(&["-C", &path, "checkout", "main"]);
+
+        let out = GitMergeTool
+            .execute(
+                json!({ "path": path, "branch": "feature/backend" }),
+                &ctx(),
+            )
+            .await
+            .expect("git_merge");
+        assert_eq!(out["merged"], json!(true));
+        assert_eq!(out["conflicts"], json!([]));
+        assert_eq!(out["aborted"], json!(false));
+        assert!(repo.join("api.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn git_merge_reports_conflicts_and_supports_abort_on_conflict() {
+        let (dir, path) = make_repo();
+        let repo = dir.path();
+
+        write_file(repo, "shared.txt", "line1\n");
+        run_cli(&["-C", &path, "add", "shared.txt"]);
+        run_cli(&["-C", &path, "commit", "-q", "-m", "base"]);
+
+        run_cli(&["-C", &path, "checkout", "-b", "branch-a"]);
+        write_file(repo, "shared.txt", "from branch a\n");
+        run_cli(&["-C", &path, "add", "shared.txt"]);
+        run_cli(&["-C", &path, "commit", "-q", "-m", "change a"]);
+
+        run_cli(&["-C", &path, "checkout", "main"]);
+        write_file(repo, "shared.txt", "from main\n");
+        run_cli(&["-C", &path, "add", "shared.txt"]);
+        run_cli(&["-C", &path, "commit", "-q", "-m", "change main"]);
+
+        let tool = GitMergeTool;
+        let aborted_out = tool
+            .execute(
+                json!({
+                    "path": path,
+                    "branch": "branch-a",
+                    "abort_on_conflict": true
+                }),
+                &ctx(),
+            )
+            .await
+            .expect("merge with abort_on_conflict");
+        assert_eq!(aborted_out["merged"], json!(false));
+        assert_eq!(aborted_out["conflicts"], json!(["shared.txt"]));
+        assert_eq!(aborted_out["aborted"], json!(true));
+
+        let unabort_out = tool
+            .execute(
+                json!({
+                    "path": path,
+                    "branch": "branch-a",
+                    "abort_on_conflict": false
+                }),
+                &ctx(),
+            )
+            .await
+            .expect("merge without abort");
+        assert_eq!(unabort_out["merged"], json!(false));
+        assert_eq!(unabort_out["conflicts"], json!(["shared.txt"]));
+        assert_eq!(unabort_out["aborted"], json!(false));
+
+        run_cli(&["-C", &path, "merge", "--abort"]);
+    }
+
+    #[tokio::test]
+    async fn git_tools_enforce_workspace_root_jail() {
+        let (dir, _path) = make_repo();
+        let outer = tempdir().unwrap();
+        let jailed = ToolContext {
+            session_id: uuid::Uuid::new_v4(),
+            agent_name: "backend_dev".into(),
+            project_id: None,
+            run_id: None,
+            workspace_root: Some(dir.path().to_path_buf()),
+        };
+
+        // Inside workspace using default '.' works.
+        let status = GitStatusTool.execute(json!({}), &jailed).await.unwrap();
+        assert_eq!(status["exit_code"], json!(0));
+
+        // Passing an escaping repo path fails.
+        let escaped_status = GitStatusTool
+            .execute(
+                json!({ "path": outer.path().to_str().unwrap() }),
+                &jailed,
+            )
+            .await
+            .expect_err("escaping path must fail");
+        assert!(escaped_status.contains("escapes workspace_root"));
+
+        // Passing a traversing file path to git_commit fails.
+        let escaped_commit = GitCommitTool
+            .execute(
+                json!({
+                    "message": "bad",
+                    "paths": ["../escape.txt"]
+                }),
+                &jailed,
+            )
+            .await
+            .expect_err("escaping commit path must fail");
+        assert!(escaped_commit.contains("escapes workspace_root"));
     }
 }

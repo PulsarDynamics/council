@@ -632,8 +632,9 @@ async fn agent_loop_run_once_with_provider_uses_swapped_provider_and_model() {
 #[tokio::test]
 async fn workflow_stage_assigned_populates_tool_context_project_and_run_id() {
     use council_core::{Tool, ToolContext, ToolOutput, WorkflowStage};
+    use std::path::PathBuf;
 
-    type CapturedIds = Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)>;
+    type CapturedIds = Option<(Option<uuid::Uuid>, Option<uuid::Uuid>, Option<PathBuf>)>;
 
     struct CaptureCtxTool {
         captured: Arc<Mutex<CapturedIds>>,
@@ -645,13 +646,14 @@ async fn workflow_stage_assigned_populates_tool_context_project_and_run_id() {
             "capture_ctx"
         }
         fn description(&self) -> &str {
-            "Capture ToolContext project_id and run_id."
+            "Capture ToolContext project_id, run_id, and workspace_root."
         }
         fn schema(&self) -> serde_json::Value {
             json!({ "type": "object", "properties": {} })
         }
         async fn execute(&self, _args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-            *self.captured.lock().unwrap() = Some((ctx.project_id, ctx.run_id));
+            *self.captured.lock().unwrap() =
+                Some((ctx.project_id, ctx.run_id, ctx.workspace_root.clone()));
             Ok(json!({ "ok": true }))
         }
     }
@@ -729,8 +731,11 @@ async fn workflow_stage_assigned_populates_tool_context_project_and_run_id() {
         EventKind::WorkflowStageAssigned {
             run_id,
             project_id,
-            stage: WorkflowStage::MarketResearch,
-            input: json!({ "idea": "AI audit explorer" }),
+            stage: WorkflowStage::BackendDev,
+            input: json!({
+                "idea": "AI audit explorer",
+                "workspace_root": "/tmp/worktree-be"
+            }),
         },
     );
     let bus = RecordingBus::new();
@@ -744,5 +749,12 @@ async fn workflow_stage_assigned_populates_tool_context_project_and_run_id() {
         .await
         .expect("workflow stage loop ok");
 
-    assert_eq!(*captured.lock().unwrap(), Some((Some(project_id), Some(run_id))));
+    assert_eq!(
+        *captured.lock().unwrap(),
+        Some((
+            Some(project_id),
+            Some(run_id),
+            Some(PathBuf::from("/tmp/worktree-be"))
+        ))
+    );
 }

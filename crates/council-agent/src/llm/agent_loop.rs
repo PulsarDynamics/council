@@ -4,6 +4,7 @@
 //! and `ToolResult`, then call the LLM again with the results. Ends on
 //! `EndTurn` or after a max-iterations safety stop.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -145,20 +146,29 @@ impl AgentLoop {
             })
             .collect();
 
-        let (project_id, run_id) = match &trigger.kind {
+        let (project_id, run_id, workspace_root) = match &trigger.kind {
             EventKind::WorkflowStageAssigned {
                 run_id,
                 project_id,
+                input,
                 ..
-            } => (Some(*project_id), Some(*run_id)),
-            _ => (None, None),
+            } => {
+                let ws = input
+                    .get("workspace_root")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                (Some(*project_id), Some(*run_id), ws)
+            }
+            _ => (None, None, None),
         };
         let tool_ctx = ToolContext {
             session_id: trigger.session_id,
             agent_name: self.spec.name.clone(),
             project_id,
             run_id,
-            workspace_root: None,
+            workspace_root,
         };
 
         for iteration in 0..MAX_ITERATIONS {

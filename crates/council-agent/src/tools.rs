@@ -3,7 +3,7 @@
 //! and event-driven stubs for `delegate_to` and `ask_user` (they publish
 //! on the bus and return immediately; the LLM loop keeps going).
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -32,6 +32,81 @@ pub trait Publisher: Send + Sync {
     }
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// Resolve `raw` against `ctx.workspace_root` when set, failing if the canonicalized
+/// target escapes the workspace root (including via `..` traversal or symlinks).
+/// When `ctx.workspace_root` is `None`, returns `PathBuf::from(raw)` unchanged.
+pub(crate) fn resolve_workspace_path(raw: &str, ctx: &ToolContext) -> Result<PathBuf, String> {
+    let Some(root) = &ctx.workspace_root else {
+        return Ok(PathBuf::from(raw));
+    };
+
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("workspace_root {}: {e}", root.display()))?;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(canon_root);
+    }
+
+    let candidate_raw = Path::new(trimmed);
+    let joined = if candidate_raw.is_relative() {
+        canon_root.join(candidate_raw)
+    } else {
+        candidate_raw.to_path_buf()
+    };
+    let normalized = normalize_lexical(&joined);
+
+    let mut probe = normalized.clone();
+    let mut tail = Vec::new();
+    while !probe.exists() {
+        if probe.is_symlink() {
+            return Err(format!(
+                "path {raw:?} traverses dangling symlink {}",
+                probe.display()
+            ));
+        }
+        let Some(name) = probe.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent.to_path_buf();
+    }
+
+    let mut resolved = std::fs::canonicalize(&probe)
+        .map_err(|e| format!("path {raw:?} cannot be resolved inside workspace_root: {e}"))?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+
+    if !resolved.starts_with(&canon_root) {
+        return Err(format!(
+            "path {raw:?} escapes workspace_root {}",
+            canon_root.display()
+        ));
+    }
+
+    Ok(resolved)
+}
+
 // ---------------- read_file ----------------
 
 pub struct ReadFileTool;
@@ -53,12 +128,13 @@ impl Tool for ReadFileTool {
             "required": ["path"]
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing 'path'".to_string())?;
-        match tokio::fs::read_to_string(path).await {
+        let resolved = resolve_workspace_path(path, ctx)?;
+        match tokio::fs::read_to_string(&resolved).await {
             Ok(content) => Ok(json!({ "path": path, "content": content, "lines": content.lines().count() })),
             Err(e) => Err(format!("read_file({path}): {e}")),
         }
@@ -98,7 +174,7 @@ impl Tool for WriteFileTool {
             .get("content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing 'content'".to_string())?;
-        let p = PathBuf::from(path);
+        let p = resolve_workspace_path(path, ctx)?;
         if let Some(parent) = p.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| format!("mkdir: {e}"))?;
         }
@@ -167,7 +243,8 @@ impl Tool for EditFileTool {
             .get("new")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing 'new'".to_string())?;
-        let original = tokio::fs::read_to_string(path)
+        let resolved = resolve_workspace_path(path, ctx)?;
+        let original = tokio::fs::read_to_string(&resolved)
             .await
             .map_err(|e| format!("read {path}: {e}"))?;
         let occurrences = original.matches(old).count();
@@ -180,7 +257,7 @@ impl Tool for EditFileTool {
             ));
         }
         let updated = original.replacen(old, new, 1);
-        tokio::fs::write(path, &updated)
+        tokio::fs::write(&resolved, &updated)
             .await
             .map_err(|e| format!("write {path}: {e}"))?;
         let env = EventEnvelope::new(
@@ -215,18 +292,21 @@ impl Tool for ListDirTool {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Directory to list. Use '.' for the current dir." }
-            },
-            "required": ["path"]
+                "path": { "type": "string", "description": "Directory to list. Defaults to '.' inside workspace_root when set." }
+            }
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| ctx.workspace_root.as_ref().map(|_| "."))
             .ok_or_else(|| "missing 'path'".to_string())?;
+        let resolved = resolve_workspace_path(path, ctx)?;
         let mut entries = Vec::new();
-        let mut rd = tokio::fs::read_dir(path)
+        let mut rd = tokio::fs::read_dir(&resolved)
             .await
             .map_err(|e| format!("read_dir({path}): {e}"))?;
         while let Some(e) = rd.next_entry().await.map_err(|e| e.to_string())? {
@@ -266,12 +346,13 @@ impl Tool for RunCommandTool {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The full command line." },
+                "cwd": { "type": "string", "description": "Optional working directory (jailed inside workspace_root when set)." },
                 "timeout_ms": { "type": "integer", "description": "Optional timeout override." }
             },
             "required": ["command"]
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let cmd = args
             .get("command")
             .and_then(|v| v.as_str())
@@ -280,9 +361,22 @@ impl Tool for RunCommandTool {
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(30_000);
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(cmd)
+        let cwd_opt = args
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(cmd);
+        if ctx.workspace_root.is_some() {
+            let workdir = resolve_workspace_path(cwd_opt.unwrap_or("."), ctx)?;
+            command.current_dir(workdir);
+        } else if let Some(cwd) = cwd_opt {
+            command.current_dir(cwd);
+        }
+
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -464,7 +558,7 @@ impl Tool for SearchCodeTool {
             "required": ["path", "pattern"]
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -477,11 +571,13 @@ impl Tool for SearchCodeTool {
             .get("max_results")
             .and_then(|v| v.as_u64())
             .unwrap_or(50) as usize;
+        let resolved = resolve_workspace_path(path, ctx)?;
+        let search_root = resolved.to_string_lossy();
         // Use ripgrep if available, else fall back to grep -R.
         let cmd = format!(
             "rg --no-heading -n --max-count 1 {pat} {path} 2>/dev/null || grep -RHn -- {pat} {path} 2>/dev/null",
             pat = shell_escape(pattern),
-            path = shell_escape(path)
+            path = shell_escape(&search_root)
         );
         let mut child = Command::new("/bin/sh")
             .arg("-c")
@@ -962,7 +1058,7 @@ pub fn builtin_tools(
     knowledge: Arc<council_knowledge::KnowledgeService>,
     pg_store: Option<council_store::PgStore>,
 ) -> Vec<Arc<dyn Tool>> {
-    use crate::tools_git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
+    use crate::tools_git::{GitCommitTool, GitDiffTool, GitLogTool, GitMergeTool, GitStatusTool};
     use crate::tools_kb::{KbGetDocumentTool, KbIngestTool, KbListSourcesTool, KbSearchTool};
     use crate::tools_web::{
         open_memory, MemoryDeleteTool, MemoryGetTool, MemoryListTool, MemorySearchTool,
@@ -995,6 +1091,7 @@ pub fn builtin_tools(
         Arc::new(GitDiffTool),
         Arc::new(GitLogTool),
         Arc::new(GitCommitTool),
+        Arc::new(GitMergeTool),
         // task board — six writers + two readers
         Arc::new(CreateTaskTool { publisher: publisher.clone() }),
         Arc::new(ClaimTaskTool { publisher: publisher.clone() }),
@@ -1023,4 +1120,144 @@ pub fn builtin_tools(
 /// Build a filtered list of tools, keeping only those in `allowed`.
 pub fn filter_tools(tools: Vec<Arc<dyn Tool>>, allowed: &std::collections::BTreeSet<String>) -> Vec<Arc<dyn Tool>> {
     tools.into_iter().filter(|t| allowed.contains(t.name())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    #[derive(Default)]
+    struct NullPublisher;
+
+    #[async_trait]
+    impl Publisher for NullPublisher {
+        async fn publish(&self, _env: &EventEnvelope) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn jailed_ctx(root: &Path) -> ToolContext {
+        ToolContext {
+            session_id: Uuid::new_v4(),
+            agent_name: "backend_dev".into(),
+            project_id: Some(Uuid::new_v4()),
+            run_id: Some(Uuid::new_v4()),
+            workspace_root: Some(root.to_path_buf()),
+        }
+    }
+
+    #[tokio::test]
+    async fn jailed_file_dir_search_and_command_tools_operate_inside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = jailed_ctx(dir.path());
+        let publisher: Arc<dyn Publisher> = Arc::new(NullPublisher);
+
+        let writer = WriteFileTool {
+            publisher: publisher.clone(),
+        };
+        let write_out = writer
+            .execute(
+                json!({ "path": "nested/src/app.txt", "content": "hello world" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_out["kind"], "created");
+
+        let editor = EditFileTool { publisher };
+        editor
+            .execute(
+                json!({
+                    "path": "nested/src/app.txt",
+                    "old": "world",
+                    "new": "council"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        let reader = ReadFileTool;
+        let read_out = reader
+            .execute(json!({ "path": "nested/src/app.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(read_out["content"], "hello council");
+
+        let lister = ListDirTool;
+        let list_out = lister.execute(json!({}), &ctx).await.unwrap();
+        assert_eq!(list_out["entries"][0]["name"], "nested");
+
+        let searcher = SearchCodeTool;
+        let search_out = searcher
+            .execute(json!({ "path": ".", "pattern": "council" }), &ctx)
+            .await
+            .unwrap();
+        assert!(search_out["matches"]
+            .as_str()
+            .unwrap()
+            .contains("hello council"));
+
+        let runner = RunCommandTool;
+        let cmd_out = runner
+            .execute(json!({ "command": "pwd" }), &ctx)
+            .await
+            .unwrap();
+        let canon_root = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(
+            cmd_out["stdout"].as_str().unwrap().trim(),
+            canon_root.to_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_workspace_path_rejects_traversal_absolute_and_symlinks() {
+        let outer = tempfile::tempdir().unwrap();
+        let ws = outer.path().join("workspace");
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+
+        let ctx = jailed_ctx(&ws);
+        let reader = ReadFileTool;
+        let writer = WriteFileTool {
+            publisher: Arc::new(NullPublisher),
+        };
+        let runner = RunCommandTool;
+
+        let err_rel = reader
+            .execute(json!({ "path": "../outside/secret.txt" }), &ctx)
+            .await
+            .expect_err(".. traversal must be rejected");
+        assert!(err_rel.contains("escapes workspace_root"), "got: {err_rel}");
+
+        let err_abs = writer
+            .execute(
+                json!({ "path": "/etc/passwd", "content": "nope" }),
+                &ctx,
+            )
+            .await
+            .expect_err("absolute outside path must be rejected");
+        assert!(err_abs.contains("escapes workspace_root"), "got: {err_abs}");
+
+        let err_cwd = runner
+            .execute(json!({ "command": "ls", "cwd": "../outside" }), &ctx)
+            .await
+            .expect_err("escaping cwd must be rejected");
+        assert!(err_cwd.contains("escapes workspace_root"), "got: {err_cwd}");
+
+        #[cfg(unix)]
+        {
+            let err_sym = reader
+                .execute(json!({ "path": "escape_link/secret.txt" }), &ctx)
+                .await
+                .expect_err("symlink escape must be rejected");
+            assert!(err_sym.contains("escapes workspace_root"), "got: {err_sym}");
+        }
+    }
 }
