@@ -67,7 +67,7 @@ council/
 ├── examples/agents/                # bonus: researcher, code-reviewer, devops
 ├── services/
 │   └── ingest/                     # optional Docling + ColBERT multimodal sidecar
-├── ui/                             # SvelteKit (Svelte 5 + TS strict + Tailwind 4)
+├── ui/                             # SvelteKit (Svelte 5 + TS strict + Tailwind 4): Console, /company, /knowledge, /history, /settings
 ├── docs/
 │   ├── WIRE_CONTRACT.md            # the 29 event types (v3) — full schema
 │   ├── TASK_BOARD.md               # per-session Redis task board design

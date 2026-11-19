@@ -59,3 +59,19 @@ Start
 - **Phase 4 — Engineering Subgraph + Git Worktrees**: Add `WorktreeManager`, `workspace_root` tool jailing, fan-out/fan-in coordinator with smart `bugfix_target` routing, `git_merge` tool, and `architect`, `backend_dev`, `frontend_dev`, `integrator` TOMLs.
 - **Phase 5 — Ephemeral Docker Sandbox**: Add `SandboxRunner` (`--cap-drop=ALL`, memory/CPU/PID caps) + `[sandbox]` TOML config for coding, integration, and QA agents.
 - **Phase 6 — SvelteKit UI**: Add `WorkflowGraph.svelte`, `InterruptGate.svelte`, artifacts browser, and Qdrant knowledge upload/search with clickable citations.
+
+---
+
+## 5. Implementation Status
+
+All 7 roadmap phases (Phases 0 through 6) are implemented:
+
+| Phase | Scope | Key Modules / Routes |
+|---|---|---|
+| **0** | Task Board v2 WIP, delta/handoff routing, `SwapProvider`, `/api/agents`, clippy | `council-orchestrator/src/{board,agents,api}.rs` |
+| **1** | PostgreSQL store (`sqlx`), Qdrant hybrid RRF + `kb_*` tools | `crates/council-store/`, `crates/council-knowledge/` |
+| **2** | Live `web_search` / `web_scrape`, multipart uploads, Docling + MaxSim sidecar | `crates/council-agent/src/tools_web.rs`, `services/ingest/` |
+| **3** | Durable `WorkflowEngine`, HITL interrupts, Wire Contract v3, `artifact_*` tools | `crates/council-core/src/workflow.rs`, `council-orchestrator/src/workflow.rs` |
+| **4** | `WorktreeManager`, `workspace_root` jailing, parallel `-be` / `-fe`, `git_merge` | `crates/council-orchestrator/src/worktree.rs`, `agents/company/` |
+| **5** | Ephemeral Docker `SandboxRunner` & `[sandbox]` TOML policy | `crates/council-agent/src/sandbox.rs`, `docs/AGENT_SCHEMA.md` |
+| **6** | `/company` DAG + HITL console, `/knowledge` hybrid search & citations UI | `ui/src/routes/{company,knowledge}/`, `ui/src/lib/components/` |
