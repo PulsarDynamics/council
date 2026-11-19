@@ -149,7 +149,7 @@ export function startMockStream(
 		send('plan', {
 			type: 'llm_call',
 			agent: 'planner',
-			model: 'gpt-4o',
+			model: 'gpt-5.5',
 			prompt_tokens: 412,
 			completion_tokens: 86,
 			duration_ms: 1320
@@ -277,7 +277,7 @@ export function startMockStream(
 		send('result', {
 			type: 'llm_call',
 			agent: 'implementer',
-			model: 'gpt-4o',
+			model: 'gpt-5.5',
 			prompt_tokens: 188,
 			completion_tokens: 24,
 			duration_ms: 640

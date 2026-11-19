@@ -106,8 +106,13 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let tools = filter_tools(all_tools, &spec.tools.allowed);
 
     let registry = ProviderRegistry::new();
-    let initial_provider = registry
-        .get(&spec.model.provider)
+    // Watch providers.toml so swaps (and initial custom provider lookups) can pick
+    // up customs without restarting the agent.
+    let providers_state = Arc::new(ProvidersState::new(
+        council_core::ProvidersFile::load(&council_core::default_providers_path()).flatten(),
+    ));
+    let initial_provider = control::lookup_provider_with(&providers_state, &spec.model.provider)
+        .or_else(|| registry.get(&spec.model.provider))
         .ok_or_else(|| anyhow::anyhow!("unknown provider {:?}", spec.model.provider))?;
     let initial_model = if spec.model.name.is_empty() {
         initial_provider.default_model().to_string()
@@ -121,12 +126,6 @@ pub async fn run(config_path: &Path) -> Result<()> {
     }));
     let sessions = Arc::new(SessionMap::new());
 
-    // Watch providers.toml so swaps can pick up new customs without
-    // restarting the agent. The watcher's initial load populates the
-    // shared in-memory state.
-    let providers_state = Arc::new(ProvidersState::new(
-        council_core::ProvidersFile::load(&council_core::default_providers_path()).flatten(),
-    ));
     let on_change: Arc<dyn Fn(Vec<council_core::ProviderConfig>) + Send + Sync> =
         Arc::new(|list: Vec<council_core::ProviderConfig>| {
             info!(
@@ -391,10 +390,22 @@ impl Publisher for RedisPublisher {
 fn load_spec(path: &Path) -> Result<council_core::AgentSpec> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading agent config {}", path.display()))?;
-    let spec: council_core::AgentSpec = toml::from_str(&text)
+    let mut spec: council_core::AgentSpec = toml::from_str(&text)
         .with_context(|| format!("parsing agent config {}", path.display()))?;
     if spec.name.is_empty() {
         anyhow::bail!("agent config has empty `name` field");
+    }
+    if let Ok(def_prov) = std::env::var("COUNCIL_DEFAULT_PROVIDER") {
+        let trimmed = def_prov.trim();
+        if !trimmed.is_empty() {
+            spec.model.provider = trimmed.to_string();
+        }
+    }
+    if let Ok(def_model) = std::env::var("COUNCIL_DEFAULT_MODEL") {
+        let trimmed = def_model.trim();
+        if !trimmed.is_empty() {
+            spec.model.name = trimmed.to_string();
+        }
     }
     Ok(spec)
 }

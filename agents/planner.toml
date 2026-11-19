@@ -8,7 +8,7 @@ publishes  = ["plan", "broadcast"]
 
 [model]
 provider   = "openai"
-name       = "gpt-4o"
+name       = "gpt-5.5"
 temperature = 0.3
 
 [prompt]

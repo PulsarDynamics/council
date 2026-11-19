@@ -22,8 +22,8 @@ Notice that `name`, `subscribes`, and `publishes` are top-level keys (there is *
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `provider` | `string` | Required | Built-in provider name (`openai`, `openai-chat`, `openai-responses`, `anthropic`) or custom provider key configured via `~/.config/council/providers.toml` / `COUNCIL_PROVIDER_<NAME>_*`. |
-| `name` | `string` | Required | Model ID (e.g. `gpt-4o`, `claude-sonnet-4-5`). If empty, uses the provider's default model. |
+| `provider` | `string` | Required | Built-in provider name (`openai`, `openai-chat`, `openai-responses`, `anthropic`, `claude-cli`, `codex-cli`) or custom provider key configured via `~/.config/council/providers.toml` / `COUNCIL_PROVIDER_<NAME>_*`. `claude-cli` and `codex-cli` invoke local Claude Code (`claude -p`) and OpenAI Codex (`codex exec`) CLIs using your subscription login without API keys. |
+| `name` | `string` | Required | Model ID (e.g. `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.3-codex`, `o3`, `o4-mini`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`, `sonnet`, `opus`, `haiku`, `fable`). If empty, uses the provider's default model. |
 | `temperature` | `f32` | `0.3` | Sampling temperature. |
 
 ---

@@ -6,6 +6,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::cli_providers::{
+    ClaudeCliProvider, CodexCliProvider, DEFAULT_CLAUDE_CLI_MODEL, DEFAULT_CODEX_CLI_MODEL,
+};
 use super::providers::{AnthropicProvider, OpenAiChatProvider, OpenAiResponsesProvider};
 use super::{LlmProvider, ProviderConfig, ProviderKind};
 
@@ -27,6 +30,8 @@ pub fn load_config(name: &str) -> Option<ProviderConfig> {
         "openai" | "openai-chat" => Some(ProviderKind::OpenAiChat),
         "openai-responses" => Some(ProviderKind::OpenAiResponses),
         "anthropic" => Some(ProviderKind::AnthropicMessages),
+        "claude-cli" | "claude_cli" => Some(ProviderKind::ClaudeCli),
+        "codex-cli" | "codex_cli" => Some(ProviderKind::CodexCli),
         _ => None,
     };
 
@@ -36,6 +41,8 @@ pub fn load_config(name: &str) -> Option<ProviderConfig> {
             "openai_chat" | "openai-chat" => Some(ProviderKind::OpenAiChat),
             "openai_responses" | "openai-responses" => Some(ProviderKind::OpenAiResponses),
             "anthropic_messages" | "anthropic" => Some(ProviderKind::AnthropicMessages),
+            "claude_cli" | "claude-cli" => Some(ProviderKind::ClaudeCli),
+            "codex_cli" | "codex-cli" => Some(ProviderKind::CodexCli),
             "custom" => Some(ProviderKind::Custom),
             _ => kind,
         },
@@ -52,7 +59,7 @@ pub fn load_config(name: &str) -> Option<ProviderConfig> {
         })
         .unwrap_or_else(|| default_base_url(kind));
 
-    // API key: provider-specific env, then well-known env, then error.
+    // API key: provider-specific env, then well-known env, then empty for CLI/custom.
     let api_key = std::env::var(format!("COUNCIL_PROVIDER_{}_API_KEY", name.to_uppercase()))
         .ok()
         .or_else(|| match kind {
@@ -60,7 +67,7 @@ pub fn load_config(name: &str) -> Option<ProviderConfig> {
                 std::env::var("OPENAI_API_KEY").ok()
             }
             ProviderKind::AnthropicMessages => std::env::var("ANTHROPIC_API_KEY").ok(),
-            ProviderKind::Custom => None,
+            ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::Custom => None,
         })
         .unwrap_or_default();
 
@@ -85,6 +92,8 @@ fn default_base_url(kind: ProviderKind) -> String {
             "https://api.openai.com/v1".into()
         }
         ProviderKind::AnthropicMessages => "https://api.anthropic.com/v1".into(),
+        ProviderKind::ClaudeCli => "claude".into(),
+        ProviderKind::CodexCli => "codex".into(),
         ProviderKind::Custom => String::new(),
     }
 }
@@ -92,8 +101,12 @@ fn default_base_url(kind: ProviderKind) -> String {
 #[allow(dead_code)]
 fn default_model(kind: ProviderKind) -> String {
     match kind {
-        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => "gpt-4o".into(),
-        ProviderKind::AnthropicMessages => "claude-sonnet-4-5".into(),
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses | ProviderKind::CodexCli => {
+            DEFAULT_CODEX_CLI_MODEL.into()
+        }
+        ProviderKind::AnthropicMessages | ProviderKind::ClaudeCli => {
+            DEFAULT_CLAUDE_CLI_MODEL.into()
+        }
         ProviderKind::Custom => String::new(),
     }
 }
@@ -112,13 +125,17 @@ impl Default for ProviderRegistry {
 }
 
 impl ProviderRegistry {
-    /// Build a registry with the three built-in providers.
+    /// Build a registry with the built-in HTTP and CLI providers.
     pub fn new() -> Self {
         let mut providers: HashMap<String, Arc<dyn LlmProvider>> = HashMap::new();
         providers.insert("openai".into(), Arc::new(OpenAiChatProvider::new()));
         providers.insert("openai-chat".into(), Arc::new(OpenAiChatProvider::new()));
         providers.insert("openai-responses".into(), Arc::new(OpenAiResponsesProvider::new()));
         providers.insert("anthropic".into(), Arc::new(AnthropicProvider::new()));
+        providers.insert("claude-cli".into(), Arc::new(ClaudeCliProvider::new()));
+        providers.insert("claude_cli".into(), Arc::new(ClaudeCliProvider::new()));
+        providers.insert("codex-cli".into(), Arc::new(CodexCliProvider::new()));
+        providers.insert("codex_cli".into(), Arc::new(CodexCliProvider::new()));
         Self { providers }
     }
 

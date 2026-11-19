@@ -1,6 +1,6 @@
 //! Shared application state. Cloned into every Axum handler.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use council_core::{AgentSpec, BoardStore};
 use council_knowledge::KnowledgeService;
@@ -18,7 +18,7 @@ pub const WS_BROADCAST_CAPACITY: usize = 1024;
 pub struct AppState {
     pub bus: Bus,
     pub board_store: BoardStore,
-    pub agents: Vec<AgentSpec>,
+    pub agents: Arc<RwLock<Vec<AgentSpec>>>,
     pub pg_store: Option<PgStore>,
     pub knowledge: Arc<KnowledgeService>,
     pub workflow_engine: Option<Arc<WorkflowEngine>>,
@@ -55,7 +55,7 @@ impl AppState {
         Arc::new(Self {
             bus,
             board_store,
-            agents,
+            agents: Arc::new(RwLock::new(agents)),
             pg_store,
             knowledge,
             workflow_engine,

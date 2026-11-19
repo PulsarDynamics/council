@@ -94,7 +94,7 @@
 							<span class="bg-muted rounded-sm px-1 py-px">↑{p}</span>
 						{/each}
 					</div>
-					<div class="mt-2 flex items-center justify-between pl-4 font-mono text-[10px]">
+					<div class="mt-2 flex items-center justify-between gap-2 pl-4 font-mono text-[10px]">
 						<span
 							class={cn(
 								'tracking-wide',
@@ -107,6 +107,14 @@
 						>
 							{STATUS_LABEL[st] ?? st}
 						</span>
+						{#if agent.provider || agent.model}
+							<span
+								class="text-muted-foreground/80 truncate"
+								title={`${agent.provider ?? 'openai'} / ${agent.model ?? 'gpt-5.5'}`}
+							>
+								{agent.provider ?? 'openai'} · {agent.model ?? 'gpt-5.5'}
+							</span>
+						{/if}
 					</div>
 				</button>
 			</li>

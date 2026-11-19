@@ -124,8 +124,8 @@ subscribes = ["plan"]      # channels to listen on
 publishes = ["spec"]       # channels to publish to
 
 [model]
-provider = "openai"        # openai | openai-responses | anthropic | custom via providers.toml
-name = "gpt-4o"
+provider = "openai"        # openai | openai-responses | anthropic | claude-cli | codex-cli | custom via providers.toml
+name = "gpt-5.5"
 temperature = 0.3
 
 [prompt]

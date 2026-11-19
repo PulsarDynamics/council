@@ -1,11 +1,15 @@
 // Provider registry that mirrors the Rust ProviderRegistry. Built-ins
-// (OpenAI Chat, OpenAI Responses, Anthropic) are always available;
-// user-added customs are read from the orchestrator's providers.toml
-// (via GET /api/providers) and upserted via POST /api/providers.
+// (Claude Code CLI, Codex CLI, OpenAI Chat, OpenAI Responses, Anthropic)
+// are always available; user-added customs are read from the orchestrator's
+// providers.toml (via GET /api/providers) and upserted via POST /api/providers.
 
-import { browser } from '$app/environment';
-
-export type ProviderKind = 'openai_chat' | 'openai_responses' | 'anthropic_messages' | 'custom';
+export type ProviderKind =
+	| 'openai_chat'
+	| 'openai_responses'
+	| 'anthropic_messages'
+	| 'claude_cli'
+	| 'codex_cli'
+	| 'custom';
 
 export interface ProviderConfig {
 	name: string;
@@ -21,31 +25,119 @@ export interface BuiltIn {
 	defaultBaseUrl: string;
 	defaultModel: string;
 	label: string;
+	subscription?: boolean;
 }
 
+export interface ModelPreset {
+	id: string;
+	label: string;
+}
+
+export const OPENAI_MODELS: ModelPreset[] = [
+	{ id: 'gpt-5.5', label: 'GPT-5.5 — Flagship agentic coding & reasoning' },
+	{ id: 'gpt-5.5-pro', label: 'GPT-5.5 Pro — Extended compute' },
+	{ id: 'gpt-5.4', label: 'GPT-5.4 — General purpose' },
+	{ id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini — Fast & cost-effective' },
+	{ id: 'gpt-5.4-nano', label: 'GPT-5.4 Nano — Ultra-low latency' },
+	{ id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex — Agentic software engineering' },
+	{ id: 'gpt-5.2-codex', label: 'GPT-5.2 Codex' },
+	{ id: 'o3', label: 'o3 — Deep reasoning' },
+	{ id: 'o4-mini', label: 'o4-mini — Fast reasoning' },
+	{ id: 'gpt-4.1', label: 'GPT-4.1' },
+	{ id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' }
+];
+
+export const ANTHROPIC_MODELS: ModelPreset[] = [
+	{ id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 — Balanced flagship' },
+	{ id: 'claude-opus-5-5', label: 'Claude Opus 5.5 — Frontier reasoning & coding' },
+	{ id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5 — Fast & light' },
+	{ id: 'sonnet', label: 'sonnet — Latest Sonnet alias (CLI)' },
+	{ id: 'opus', label: 'opus — Latest Opus alias (CLI)' },
+	{ id: 'haiku', label: 'haiku — Latest Haiku alias (CLI)' },
+	{ id: 'fable', label: 'fable — Claude Code flagship alias (CLI)' },
+	{ id: 'claude-opus-4-8', label: 'Claude Opus 4.8' },
+	{ id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+	{ id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' }
+];
+
+export const MODELS_BY_KIND: Record<ProviderKind, ModelPreset[]> = {
+	claude_cli: ANTHROPIC_MODELS,
+	anthropic_messages: ANTHROPIC_MODELS,
+	codex_cli: OPENAI_MODELS,
+	openai_chat: OPENAI_MODELS,
+	openai_responses: OPENAI_MODELS,
+	custom: [...OPENAI_MODELS, ...ANTHROPIC_MODELS]
+};
+
 export const BUILT_INS: BuiltIn[] = [
+	{
+		name: 'claude-cli',
+		kind: 'claude_cli',
+		defaultBaseUrl: 'claude',
+		defaultModel: 'claude-sonnet-5-5',
+		label: 'Claude Code CLI (Claude Pro/Max/Team subscription — no API key)',
+		subscription: true
+	},
+	{
+		name: 'codex-cli',
+		kind: 'codex_cli',
+		defaultBaseUrl: 'codex',
+		defaultModel: 'gpt-5.5',
+		label: 'Codex CLI (ChatGPT Plus/Pro/Team subscription — no API key)',
+		subscription: true
+	},
 	{
 		name: 'openai',
 		kind: 'openai_chat',
 		defaultBaseUrl: 'https://api.openai.com/v1',
-		defaultModel: 'gpt-4o',
-		label: 'OpenAI (Chat Completions)'
+		defaultModel: 'gpt-5.5',
+		label: 'OpenAI (Chat Completions API)'
 	},
 	{
 		name: 'openai-responses',
 		kind: 'openai_responses',
 		defaultBaseUrl: 'https://api.openai.com/v1',
-		defaultModel: 'gpt-4o',
+		defaultModel: 'gpt-5.5',
 		label: 'OpenAI (Responses API)'
 	},
 	{
 		name: 'anthropic',
 		kind: 'anthropic_messages',
 		defaultBaseUrl: 'https://api.anthropic.com/v1',
-		defaultModel: 'claude-sonnet-4-5',
+		defaultModel: 'claude-sonnet-5-5',
 		label: 'Anthropic (Messages API)'
 	}
 ];
+
+export function modelsForProvider(
+	providerName: string,
+	customs?: Record<string, ProviderConfig>
+): ModelPreset[] {
+	const custom = customs?.[providerName];
+	if (custom) {
+		const base = MODELS_BY_KIND[custom.kind] ?? OPENAI_MODELS;
+		if (custom.defaultModel && !base.some((m) => m.id === custom.defaultModel)) {
+			return [{ id: custom.defaultModel, label: `${custom.defaultModel} (custom default)` }, ...base];
+		}
+		return base;
+	}
+	const builtin = BUILT_INS.find((b) => b.name === providerName);
+	if (builtin) {
+		return MODELS_BY_KIND[builtin.kind];
+	}
+	return [...OPENAI_MODELS, ...ANTHROPIC_MODELS];
+}
+
+export function defaultModelForProvider(
+	providerName: string,
+	customs?: Record<string, ProviderConfig>
+): string {
+	const custom = customs?.[providerName];
+	if (custom?.defaultModel) return custom.defaultModel;
+	const builtin = BUILT_INS.find((b) => b.name === providerName);
+	if (builtin) return builtin.defaultModel;
+	return 'gpt-5.5';
+}
 
 const ORCHESTRATOR_BASE: string =
 	(import.meta.env.VITE_COUNCIL_API as string | undefined) ?? '';
@@ -62,8 +154,6 @@ export async function fetchProviders(): Promise<ProvidersView> {
 		const text = await res.text();
 		throw new Error(`fetch providers failed: ${res.status} ${text}`);
 	}
-	// The API returns snake_case-ish keys (`base_url`, `api_key`,
-	// `default_model`); normalise to camelCase for the UI.
 	const raw = (await res.json()) as {
 		path: string;
 		providers: Record<
@@ -123,17 +213,28 @@ export function kindLabel(kind: ProviderKind): string {
 			return 'OpenAI Responses';
 		case 'anthropic_messages':
 			return 'Anthropic Messages';
+		case 'claude_cli':
+			return 'Claude Code CLI (Subscription)';
+		case 'codex_cli':
+			return 'Codex CLI (Subscription)';
 		case 'custom':
 			return 'Custom (OpenAI-compatible)';
 	}
 }
 
+export function isCliKind(kind: ProviderKind): boolean {
+	return kind === 'claude_cli' || kind === 'codex_cli';
+}
+
 export function envVarsFor(p: ProviderConfig): string[] {
 	const upper = p.name.toUpperCase();
-	return [
+	const lines = [
 		`COUNCIL_PROVIDER_${upper}_KIND=${p.kind}`,
 		`COUNCIL_PROVIDER_${upper}_BASE_URL=${p.baseUrl}`,
-		`COUNCIL_PROVIDER_${upper}_API_KEY=${p.apiKey || '<set your key>'}`,
 		`COUNCIL_PROVIDER_${upper}_MODEL=${p.defaultModel}`
 	];
+	if (!isCliKind(p.kind)) {
+		lines.splice(2, 0, `COUNCIL_PROVIDER_${upper}_API_KEY=${p.apiKey || '<set your key>'}`);
+	}
+	return lines;
 }

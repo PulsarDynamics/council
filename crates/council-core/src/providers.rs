@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Wire format the provider speaks.
+/// Wire format or local CLI backend the provider speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderKind {
     /// OpenAI /v1/chat/completions. Also works with any OpenAI-compatible
@@ -42,6 +42,14 @@ pub enum ProviderKind {
     /// Anthropic /v1/messages. Distinctive tool-use + content-block shape.
     #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
+    /// Local Claude Code CLI (`claude -p`), authenticating via the operator's
+    /// Claude Pro/Max/Team subscription (OAuth / keychain) without an API key.
+    #[serde(rename = "claude_cli")]
+    ClaudeCli,
+    /// Local OpenAI Codex CLI (`codex exec`), authenticating via the operator's
+    /// ChatGPT Plus/Pro/Team subscription (`~/.codex/auth.json`) without an API key.
+    #[serde(rename = "codex_cli")]
+    CodexCli,
     /// Any other OpenAI-compatible /v1/chat/completions endpoint. Same
     /// wire format as `OpenAiChat` but conceptually a "custom" entry the
     /// user added in the settings menu.
@@ -50,13 +58,24 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// Human-friendly label for UI and logs.
     pub fn label(&self) -> &'static str {
         match self {
             Self::OpenAiChat => "OpenAI Chat Completions",
             Self::OpenAiResponses => "OpenAI Responses",
             Self::AnthropicMessages => "Anthropic Messages",
+            Self::ClaudeCli => "Claude Code CLI (Subscription)",
+            Self::CodexCli => "Codex CLI (Subscription)",
             Self::Custom => "Custom",
         }
+    }
+
+    /// Returns `true` if this provider requires an HTTP API key by default.
+    pub fn requires_api_key(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenAiChat | Self::OpenAiResponses | Self::AnthropicMessages
+        )
     }
 }
 
@@ -167,6 +186,37 @@ mod tests {
         let back: ProvidersFile = toml::from_str(&s).unwrap();
         assert_eq!(back.providers.len(), 1);
         assert!(back.providers.contains_key("groq"));
+    }
+
+    #[test]
+    fn cli_provider_kinds_roundtrip_and_do_not_require_api_keys() {
+        let mut f = ProvidersFile::default();
+        f.upsert(
+            "my-claude",
+            ProviderEntry {
+                kind: ProviderKind::ClaudeCli,
+                base_url: "claude".into(),
+                api_key: String::new(),
+                default_model: "claude-sonnet-5-5".into(),
+            },
+        );
+        f.upsert(
+            "my-codex",
+            ProviderEntry {
+                kind: ProviderKind::CodexCli,
+                base_url: "codex".into(),
+                api_key: String::new(),
+                default_model: "gpt-5.5".into(),
+            },
+        );
+        let s = toml::to_string(&f).unwrap();
+        let back: ProvidersFile = toml::from_str(&s).unwrap();
+        assert_eq!(back.providers["my-claude"].kind, ProviderKind::ClaudeCli);
+        assert_eq!(back.providers["my-codex"].kind, ProviderKind::CodexCli);
+        assert!(!ProviderKind::ClaudeCli.requires_api_key());
+        assert!(!ProviderKind::CodexCli.requires_api_key());
+        assert!(!ProviderKind::Custom.requires_api_key());
+        assert!(ProviderKind::OpenAiChat.requires_api_key());
     }
 
     #[test]

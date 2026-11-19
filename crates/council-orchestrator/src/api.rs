@@ -75,7 +75,11 @@ impl From<&council_core::AgentSpec> for AgentDto {
 pub async fn list_agents(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<AgentDto>>, StatusCode> {
-    let list = state.agents.iter().map(AgentDto::from).collect();
+    let guard = state
+        .agents
+        .read()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let list = guard.iter().map(AgentDto::from).collect();
     Ok(Json(list))
 }
 
@@ -437,24 +441,56 @@ pub struct SwapProviderResponse {
     pub message: String,
 }
 
-/// POST /api/control/swap — switch a running agent's LLM mid-session.
-/// Publishes a `SwapProvider` control event on `council:control`. The
-/// agent responds by summarizing, gathering files, and resuming.
+/// POST /api/control/swap — switch a running agent's LLM mid-session (or all
+/// agents when `agent == "*"`). Publishes a `SwapProvider` control event on
+/// `council:control` and updates the orchestrator's in-memory agent roster.
 pub async fn swap_provider(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SwapProviderRequest>,
 ) -> Result<Json<SwapProviderResponse>, (StatusCode, String)> {
-    if req.agent.trim().is_empty() {
+    let target_agent = req.agent.trim();
+    if target_agent.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "agent is required".into()));
     }
-    if req.provider.trim().is_empty() {
+    let provider_name = req.provider.trim();
+    if provider_name.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "provider is required".into()));
     }
+    let clean_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let resolved_default_model = clean_model.clone().unwrap_or_else(|| {
+        let path = council_core::default_providers_path();
+        let file = council_core::ProvidersFile::load(&path);
+        if let Some(entry) = file.providers.get(provider_name) {
+            if !entry.default_model.trim().is_empty() {
+                return entry.default_model.clone();
+            }
+        }
+        match provider_name {
+            "anthropic" | "claude-cli" | "claude_cli" => "claude-sonnet-5-5".to_string(),
+            _ => "gpt-5.5".to_string(),
+        }
+    });
+
+    if let Ok(mut guard) = state.agents.write() {
+        for spec in guard.iter_mut() {
+            if target_agent == "*" || spec.name == target_agent {
+                spec.model.provider = provider_name.to_string();
+                spec.model.name = resolved_default_model.clone();
+            }
+        }
+    }
+
     let env = ControlEnvelope {
         event: ControlEvent::SwapProvider {
-            agent: req.agent.clone(),
-            provider: req.provider.clone(),
-            model: req.model.clone(),
+            agent: target_agent.to_string(),
+            provider: provider_name.to_string(),
+            model: Some(resolved_default_model.clone()),
             reason: req.reason.clone(),
         },
     };
@@ -467,9 +503,7 @@ pub async fn swap_provider(
         dispatched: true,
         message: format!(
             "swap dispatched: agent={} provider={} model={}",
-            req.agent,
-            req.provider,
-            req.model.as_deref().unwrap_or("(default)")
+            target_agent, provider_name, resolved_default_model
         ),
     }))
 }

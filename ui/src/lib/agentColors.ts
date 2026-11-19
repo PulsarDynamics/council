@@ -12,6 +12,8 @@ import type { AgentDto } from './api';
 export interface AgentWithAccent extends AgentSummary {
 	accent: string;
 	id: string; // lowercased name; matches our `agent_status` event `agent` field
+	provider?: string;
+	model?: string;
 	sandboxEnabled?: boolean;
 	sandboxImage?: string;
 }
@@ -70,6 +72,8 @@ export function toAgentsWithAccent(dtos: AgentDto[]): AgentWithAccent[] {
 			subscribes: d.subscribes,
 			publishes: d.publishes,
 			accent: accentOf(d.name),
+			provider: d.provider,
+			model: d.model,
 			sandboxEnabled: d.sandbox_enabled,
 			sandboxImage: d.sandbox_image
 		};

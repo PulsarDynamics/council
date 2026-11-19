@@ -58,8 +58,20 @@ impl ProcessManager {
         for path in paths {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            let spec: AgentSpec =
+            let mut spec: AgentSpec =
                 toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            if let Ok(def_prov) = std::env::var("COUNCIL_DEFAULT_PROVIDER") {
+                let trimmed = def_prov.trim();
+                if !trimmed.is_empty() {
+                    spec.model.provider = trimmed.to_string();
+                }
+            }
+            if let Ok(def_model) = std::env::var("COUNCIL_DEFAULT_MODEL") {
+                let trimmed = def_model.trim();
+                if !trimmed.is_empty() {
+                    spec.model.name = trimmed.to_string();
+                }
+            }
             // Sanity: the agent's `name` must match the filename stem.
             // (We saw this blow up in the original Agent Orchestra attempt.)
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {

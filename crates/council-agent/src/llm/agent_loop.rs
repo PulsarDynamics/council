@@ -89,7 +89,7 @@ impl AgentLoop {
         let config = load_config(&self.spec.model.provider).ok_or_else(|| {
             LlmError::Config(format!("missing config for provider {}", self.spec.model.provider))
         })?;
-        if config.api_key.is_empty() {
+        if config.kind.requires_api_key() && config.api_key.is_empty() {
             return Err(LlmError::MissingApiKey(self.spec.model.provider.clone()));
         }
 

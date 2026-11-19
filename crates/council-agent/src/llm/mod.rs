@@ -9,6 +9,7 @@
 //! providers without touching code.
 
 pub mod agent_loop;
+pub mod cli_providers;
 pub mod providers;
 pub mod registry;
 pub mod sse;

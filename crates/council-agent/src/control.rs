@@ -139,7 +139,35 @@ pub async fn perform_swap(
 
     let (dump, files) = dump;
     if dump.trim().is_empty() {
-        warn!(agent = %deps.agent_name, "swap requested on empty session; nothing to summarize");
+        info!(
+            agent = %deps.agent_name,
+            new_provider = %new_provider_name,
+            new_model = %new_model,
+            "swap requested on empty session; switching provider without summarization"
+        );
+        let _ = deps
+            .publisher
+            .publish(&EventEnvelope::new(
+                "broadcast",
+                Event::new(
+                    deps.session_id,
+                    EventKind::System {
+                        message: format!(
+                            "[{}] provider swap: {} -> {} (model: {}{})",
+                            deps.agent_name,
+                            deps.provider.name(),
+                            new_provider_name,
+                            new_model,
+                            reason
+                                .as_deref()
+                                .map(|r| format!(", reason: {r}"))
+                                .unwrap_or_default()
+                        ),
+                    },
+                ),
+            ))
+            .await;
+        return Ok(Vec::new());
     }
 
     const PER_FILE_CAP: usize = 4_000;
@@ -190,14 +218,30 @@ pub async fn perform_swap(
         temperature: 0.2,
         tools: Vec::new(),
     };
-    let summary = deps.provider.complete(summary_req).await?;
-    let summary_text = summary.content.unwrap_or_default();
-    info!(
-        agent = %deps.agent_name,
-        new = %new_provider_name,
-        summary_tokens = summary.prompt_tokens + summary.completion_tokens,
-        "swap: produced handoff summary"
-    );
+    let summary_text = match deps.provider.complete(summary_req).await {
+        Ok(summary) => {
+            info!(
+                agent = %deps.agent_name,
+                new = %new_provider_name,
+                summary_tokens = summary.prompt_tokens + summary.completion_tokens,
+                "swap: produced handoff summary"
+            );
+            summary.content.unwrap_or_default()
+        }
+        Err(e) => {
+            warn!(
+                agent = %deps.agent_name,
+                error = %e,
+                "swap: previous provider failed to summarize session; falling back to raw transcript excerpt"
+            );
+            let mut fallback = dump.clone();
+            if fallback.len() > 8_000 {
+                fallback.truncate(8_000);
+                fallback.push_str("\n…(truncated)");
+            }
+            fallback
+        }
+    };
 
     let mut new_history: Vec<ChatMessage> = Vec::new();
     new_history.push(ChatMessage {
@@ -277,7 +321,7 @@ pub async fn handle_control(
             model,
             reason,
         } => {
-            if agent != &ctx.agent_name {
+            if agent != &ctx.agent_name && agent != "*" {
                 return Ok(None);
             }
             let new_provider = lookup_provider_with(&ctx.providers, provider).ok_or_else(|| {
@@ -395,10 +439,37 @@ pub fn lookup_provider_with(
     state: &ProvidersState,
     name: &str,
 ) -> Option<Arc<dyn LlmProvider>> {
+    use crate::llm::cli_providers::{ClaudeCliProvider, CodexCliProvider};
     use crate::llm::providers::{
         AnthropicProvider, OpenAiChatProvider, OpenAiResponsesProvider,
     };
-    // 1. Built-ins.
+    // 1. Custom from the in-memory state (kept fresh by notify) takes precedence if defined.
+    let snapshot = state.snapshot();
+    if let Some(entry) = snapshot.into_iter().find(|c| c.name == name) {
+        let upper = name.to_uppercase();
+        if !entry.api_key.is_empty() {
+            std::env::set_var(format!("COUNCIL_PROVIDER_{upper}_API_KEY"), &entry.api_key);
+        }
+        if !entry.base_url.is_empty() {
+            std::env::set_var(format!("COUNCIL_PROVIDER_{upper}_BASE_URL"), &entry.base_url);
+        }
+        let provider: Arc<dyn LlmProvider> = match entry.kind {
+            ProviderKind::AnthropicMessages => {
+                Arc::new(AnthropicProvider::with_base_url(entry.base_url))
+            }
+            ProviderKind::OpenAiResponses => {
+                Arc::new(OpenAiResponsesProvider::with_base_url(entry.base_url))
+            }
+            ProviderKind::ClaudeCli => Arc::new(ClaudeCliProvider::with_bin(entry.base_url)),
+            ProviderKind::CodexCli => Arc::new(CodexCliProvider::with_bin(entry.base_url)),
+            ProviderKind::OpenAiChat | ProviderKind::Custom => {
+                Arc::new(OpenAiChatProvider::with_base_url(entry.base_url))
+            }
+        };
+        return Some(provider);
+    }
+
+    // 2. Built-ins.
     if matches!(name, "openai" | "openai-chat") {
         return Some(Arc::new(OpenAiChatProvider::new()));
     }
@@ -408,21 +479,13 @@ pub fn lookup_provider_with(
     if name == "anthropic" {
         return Some(Arc::new(AnthropicProvider::new()));
     }
-    // 2. Custom from the in-memory state (kept fresh by notify).
-    let snapshot = state.snapshot();
-    let entry = snapshot.into_iter().find(|c| c.name == name)?;
-    let upper = name.to_uppercase();
-    if !entry.api_key.is_empty() {
-        std::env::set_var(format!("COUNCIL_PROVIDER_{upper}_API_KEY"), &entry.api_key);
+    if matches!(name, "claude-cli" | "claude_cli") {
+        return Some(Arc::new(ClaudeCliProvider::new()));
     }
-    if !entry.base_url.is_empty() {
-        std::env::set_var(format!("COUNCIL_PROVIDER_{upper}_BASE_URL"), &entry.base_url);
+    if matches!(name, "codex-cli" | "codex_cli") {
+        return Some(Arc::new(CodexCliProvider::new()));
     }
-    let provider: Arc<dyn LlmProvider> = match entry.kind {
-        ProviderKind::AnthropicMessages => Arc::new(AnthropicProvider::with_base_url(entry.base_url)),
-        _ => Arc::new(OpenAiChatProvider::with_base_url(entry.base_url)),
-    };
-    Some(provider)
+    None
 }
 
 #[allow(dead_code)]

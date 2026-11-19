@@ -46,7 +46,7 @@ impl OpenAiChatProvider {
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             name: "openai".into(),
-            default_model: "gpt-4o".into(),
+            default_model: "gpt-5.5".into(),
             default_base_url: base_url.into(),
             http: Client::builder()
                 .user_agent(USER_AGENT)
@@ -426,7 +426,7 @@ impl OpenAiResponsesProvider {
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             name: "openai-responses".into(),
-            default_model: "gpt-4o".into(),
+            default_model: "gpt-5.5".into(),
             default_base_url: base_url.into(),
             http: Client::builder()
                 .user_agent(USER_AGENT)
@@ -798,7 +798,7 @@ impl AnthropicProvider {
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             name: "anthropic".into(),
-            default_model: "claude-sonnet-4-5".into(),
+            default_model: "claude-sonnet-5-5".into(),
             default_base_url: base_url.into(),
             http: Client::builder()
                 .user_agent(USER_AGENT)
