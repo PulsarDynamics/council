@@ -1,11 +1,12 @@
 # Wire Contract
 
-> **Contract version**: `2` (`council_core::WIRE_CONTRACT_VERSION`)
+> **Contract version**: `3` (`council_core::WIRE_CONTRACT_VERSION`)
 > **Sources of truth**:
 > - [`crates/council-core/src/event.rs`](../crates/council-core/src/event.rs)
 > - [`crates/council-core/src/bus.rs`](../crates/council-core/src/bus.rs)
 > - [`crates/council-core/src/control.rs`](../crates/council-core/src/control.rs)
 > - [`crates/council-core/src/task.rs`](../crates/council-core/src/task.rs)
+> - [`crates/council-core/src/workflow.rs`](../crates/council-core/src/workflow.rs)
 > - [`ui/src/lib/types.ts`](../ui/src/lib/types.ts)
 
 All cross-process communication uses JSON-encoded UTF-8 payloads over Redis pub/sub and WebSocket (`/ws`).
@@ -19,6 +20,7 @@ All cross-process communication uses JSON-encoded UTF-8 payloads over Redis pub/
 | `EVENTS_CHANNEL` | `council:events` | `EventEnvelope` | Agents / Orchestrator -> Orchestrator / Agents / WS |
 | `CONTROL_CHANNEL` | `council:control` | `ControlEnvelope` | Orchestrator -> Agents |
 | `TASKS_COMMANDS_CHANNEL` | `council:tasks:commands` | `TaskCommandEnvelope` | Agents -> Orchestrator (`board::run`) |
+| `WORKFLOW_COMMANDS_CHANNEL` | `council:workflows:commands` | `WorkflowCommandEnvelope` | Agents -> Orchestrator (`workflow::run_command_listener`) |
 
 ### Routing Keys (`EventEnvelope.channel`)
 
@@ -30,6 +32,15 @@ Defined in `council_core::channels`:
 - `result` — Implementer -> completion
 - `broadcast` — Observability / UI / shared announcements (`AgentMessageDelta` MUST publish here so downstream agents are not woken per token)
 - `tasks` — Task board state events (`task_*`)
+- `workflow` — Durable AI Company workflow, HITL interrupt, artifact, and knowledge events
+- `stage:market_research` — Orchestrator -> `market_researcher`
+- `stage:prd_planner` — Orchestrator -> `prd_planner`
+- `stage:architect_and_code` — Orchestrator -> Phase 3 engineering stage placeholder
+- `stage:architect` — Orchestrator -> system architect (Phase 4 subgraph)
+- `stage:backend_dev` — Orchestrator -> backend developer (Phase 4 subgraph)
+- `stage:frontend_dev` — Orchestrator -> frontend developer (Phase 4 subgraph)
+- `stage:integrator` — Orchestrator -> worktree integrator (Phase 4 subgraph)
+- `stage:qa_runner` — Orchestrator -> `qa_runner`
 
 ---
 
@@ -65,9 +76,17 @@ Defined in `council_core::channels`:
 }
 ```
 
+### `WorkflowCommandEnvelope`
+
+```json
+{
+  "command": { "kind": "...", "...": "..." }
+}
+```
+
 ---
 
-## 3. Event Kinds (`20` total in v2)
+## 3. Event Kinds (`29` total in v3)
 
 Serialized with `#[serde(tag = "type", rename_all = "snake_case")]`.
 
@@ -93,6 +112,15 @@ Serialized with `#[serde(tag = "type", rename_all = "snake_case")]`.
 | `task_completed` | `task: Task` | Added in v2 |
 | `task_failed` | `task: Task` | Added in v2 |
 | `task_cancelled` | `task: Task` | Added in v2 |
+| `workflow_started` | `run_id: Uuid`, `project_id: Uuid`, `template: string`, `idea: string` | Added in v3 |
+| `workflow_stage_assigned` | `run_id: Uuid`, `project_id: Uuid`, `stage: WorkflowStage`, `input: any` | Added in v3; populates `ToolContext.{project_id, run_id}` |
+| `workflow_stage_changed` | `run_id: Uuid`, `from_stage: WorkflowStage`, `to_stage: WorkflowStage`, `retry_count: u32` | Added in v3 |
+| `workflow_completed` | `run_id: Uuid`, `summary: string` | Added in v3 |
+| `workflow_failed` | `run_id: Uuid`, `stage: WorkflowStage`, `error: string` | Added in v3 |
+| `interrupt_requested` | `interrupt_id: Uuid`, `run_id: Uuid`, `kind: InterruptKind`, `payload: any` | Added in v3 |
+| `interrupt_resolved` | `interrupt_id: Uuid`, `run_id: Uuid`, `kind: InterruptKind`, `decision: any` | Added in v3 |
+| `artifact_created` | `artifact_id: Uuid`, `run_id: Uuid`, `kind: ArtifactKind`, `version: i32`, `title: string`, `created_by: string` | Added in v3 |
+| `knowledge_indexed` | `doc_id: Uuid`, `collection: string`, `source_uri: string`, `chunk_count: usize` | Added in v3 |
 
 ### `Task` Schema
 
@@ -143,3 +171,35 @@ Serialized with `#[serde(tag = "kind", rename_all = "snake_case")]`.
 | `complete_task` | `session_id`, `task_id`, `agent`, `output` |
 | `fail_task` | `session_id`, `task_id`, `agent`, `error` |
 | `cancel_task` | `session_id`, `task_id`, `agent`, `reason` |
+
+---
+
+## 6. Workflow Commands (`council:workflows:commands`)
+
+Serialized with `#[serde(tag = "kind", rename_all = "snake_case")]`.
+
+| `kind` | Fields | Effect |
+|---|---|---|
+| `complete_stage` | `run_id`, `session_id`, `stage`, `agent`, `output` | Persists stage outputs + checkpoint and advances state machine or creates HITL gate |
+| `fail_stage` | `run_id`, `session_id`, `stage`, `agent`, `error` | Marks run `failed`, appends checkpoint, emits `workflow_failed` + `error` |
+| `request_ask_user` | `run_id`, `session_id`, `agent`, `question` | Pauses run as `waiting_human` and creates an `ask_user` interrupt |
+
+---
+
+## 7. HITL Resume Payloads (`POST /api/workflows/:id/resume`)
+
+Request body accepts optional `"interrupt_id": "uuid-v4"` alongside the flattened tagged `ResumeDecision`:
+
+- **PRD Review**:
+  ```json
+  { "kind": "prd_review", "approved": true, "feedback": null }
+  ```
+- **QA Escalation**:
+  ```json
+  { "kind": "qa_escalation", "action": "retry", "guidance": "Handle empty payload" }
+  ```
+  (`"action"` is `"retry" | "abort"`)
+- **Ask User**:
+  ```json
+  { "kind": "ask_user", "answer": "Target mid-market B2B SaaS" }
+  ```

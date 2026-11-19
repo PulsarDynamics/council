@@ -58,17 +58,18 @@ council/
 │   ├── council-store/              # PostgreSQL persistence + migrations (`sqlx`)
 │   ├── council-knowledge/          # Qdrant hybrid (dense + sparse RRF) + citations
 │   ├── council-orchestrator/       # `serve` subcommand — Axum + WS + agent process manager
-│   └── council-agent/              # `agent` subcommand — LLM client + 31 tools + TOML loader
-├── agents/                         # starter agent TOML configs
+│   └── council-agent/              # `agent` subcommand — LLM client + 34 tools + TOML loader
+├── agents/                         # starter & AI-company agent TOML configs
 │   ├── planner.toml
 │   ├── designer.toml
-│   └── implementer.toml
+│   ├── implementer.toml
+│   └── company/                    # market_researcher, prd_planner, qa_runner
 ├── examples/agents/                # bonus: researcher, code-reviewer, devops
 ├── services/
 │   └── ingest/                     # optional Docling + ColBERT multimodal sidecar
 ├── ui/                             # SvelteKit (Svelte 5 + TS strict + Tailwind 4)
 ├── docs/
-│   ├── WIRE_CONTRACT.md            # the 20 event types (v2) — full schema
+│   ├── WIRE_CONTRACT.md            # the 29 event types (v3) — full schema
 │   ├── TASK_BOARD.md               # per-session Redis task board design
 │   ├── AI_COMPANY_PLAN.md          # vector DB + stateful workflow roadmap
 │   ├── AGENT_SCHEMA.md             # TOML schema for agent configs
@@ -145,11 +146,11 @@ allowed = ["read_file", "search_code", "ask_user"]
 
 ---
 
-## 6. Wire contract (20 event types, v2)
+## 6. Wire contract (29 event types, v3)
 
 See `docs/WIRE_CONTRACT.md` and `docs/TASK_BOARD.md` for the full schema. Short version:
 
-`user_message` · `agent_message` · `agent_message_delta` · `agent_thinking` · `tool_call` · `tool_result` · `file_change` · `agent_status` · `llm_call` · `system` · `session_created` · `session_completed` · `session_cancelled` · `error` · `task_created` · `task_claimed` · `task_updated` · `task_completed` · `task_failed` · `task_cancelled`
+`user_message` · `agent_message` · `agent_message_delta` · `agent_thinking` · `tool_call` · `tool_result` · `file_change` · `agent_status` · `llm_call` · `system` · `session_created` · `session_completed` · `session_cancelled` · `error` · `task_created` · `task_claimed` · `task_updated` · `task_completed` · `task_failed` · `task_cancelled` · `workflow_started` · `workflow_stage_assigned` · `workflow_stage_changed` · `workflow_completed` · `workflow_failed` · `interrupt_requested` · `interrupt_resolved` · `artifact_created` · `knowledge_indexed`
 
 **Rules**:
 - Every event has a stable `id` (UUID), `session_id`, `timestamp` (RFC3339), and `kind` discriminator.
