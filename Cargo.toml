@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/council-core",
+    "crates/council-store",
     "crates/council-orchestrator",
     "crates/council-agent",
 ]
@@ -10,11 +11,12 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.75"
+rust-version = "1.82"
 
 [workspace.dependencies]
 # Internal
 council-core = { path = "crates/council-core" }
+council-store = { path = "crates/council-store" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -26,13 +28,16 @@ thiserror = "1"
 anyhow = "1"
 
 # Common
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 futures = "0.3"
 
 # Async
 tokio = { version = "1", features = ["full"] }
+
+# Postgres
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros", "derive"] }
 
 # HTTP / WS (orchestrator)
 axum = { version = "0.7", features = ["ws"] }
