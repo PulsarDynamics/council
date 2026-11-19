@@ -4,7 +4,7 @@ services:
     container_name: council-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "${COUNCIL_REDIS_PORT:-6379}:6379"
     volumes:
       - council-redis-data:/data
     healthcheck:
@@ -13,5 +13,40 @@ services:
       timeout: 3s
       retries: 5
 
+  postgres:
+    image: postgres:17-alpine
+    container_name: council-postgres
+    restart: unless-stopped
+    ports:
+      - "${COUNCIL_PG_PORT:-5434}:5432"
+    environment:
+      POSTGRES_USER: ${COUNCIL_PG_USER:-council}
+      POSTGRES_PASSWORD: ${COUNCIL_PG_PASSWORD:-council}
+      POSTGRES_DB: ${COUNCIL_PG_DB:-council}
+    volumes:
+      - council-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${COUNCIL_PG_USER:-council} -d ${COUNCIL_PG_DB:-council}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.6
+    container_name: council-qdrant
+    restart: unless-stopped
+    ports:
+      - "${COUNCIL_QDRANT_HTTP_PORT:-6333}:6333"
+      - "${COUNCIL_QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - council-qdrant-data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
 volumes:
   council-redis-data:
+  council-postgres-data:
+  council-qdrant-data:
