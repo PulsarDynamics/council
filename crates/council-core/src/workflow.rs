@@ -36,6 +36,27 @@ pub enum BugfixTarget {
     FrontendOnly,
 }
 
+impl BugfixTarget {
+    /// Canonical lowercase snake-case identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::BackendOnly => "backend_only",
+            Self::FrontendOnly => "frontend_only",
+        }
+    }
+
+    /// Parse a bugfix target string. Returns `None` for unrecognized values.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim() {
+            "both" => Self::Both,
+            "backend_only" => Self::BackendOnly,
+            "frontend_only" => Self::FrontendOnly,
+            _ => return None,
+        })
+    }
+}
+
 /// Execution lifecycle status of a workflow run persisted in `workflow_runs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -299,15 +320,7 @@ impl CompanyState {
     /// Reducer helper that appends non-empty file paths without duplicating
     /// entries already tracked in `changed_files`.
     pub fn append_changed_files(&mut self, files: impl IntoIterator<Item = String>) {
-        for raw in files {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !self.changed_files.iter().any(|existing| existing == trimmed) {
-                self.changed_files.push(trimmed.to_string());
-            }
-        }
+        push_unique_paths(&mut self.changed_files, files);
     }
 }
 
@@ -321,6 +334,8 @@ pub struct EngineeringState {
     pub qa_error_trace: Option<String>,
     pub changed_files: Vec<String>,
     pub bugfix_target: BugfixTarget,
+    #[serde(default)]
+    pub integration_worktree: Option<String>,
     pub backend_branch: Option<String>,
     pub frontend_branch: Option<String>,
     pub backend_worktree: Option<String>,
@@ -329,6 +344,25 @@ pub struct EngineeringState {
     pub frontend_summary: Option<String>,
     pub backend_done: bool,
     pub frontend_done: bool,
+}
+
+impl EngineeringState {
+    /// Append non-empty file paths into `changed_files` without duplicating entries.
+    pub fn append_changed_files(&mut self, files: impl IntoIterator<Item = String>) {
+        push_unique_paths(&mut self.changed_files, files);
+    }
+}
+
+fn push_unique_paths(dest: &mut Vec<String>, files: impl IntoIterator<Item = String>) {
+    for raw in files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !dest.iter().any(|existing| existing == trimmed) {
+            dest.push(trimmed.to_string());
+        }
+    }
 }
 
 /// Action chosen by an operator at a QA escalation interrupt.
@@ -515,5 +549,26 @@ mod tests {
         assert_eq!(WorkflowStage::Aborted.channel(), None);
         assert!(WorkflowStatus::Completed.is_terminal());
         assert!(!WorkflowStatus::WaitingHuman.is_terminal());
+    }
+
+    #[test]
+    fn bugfix_target_and_engineering_state_roundtrip() {
+        assert_eq!(BugfixTarget::Both.as_str(), "both");
+        assert_eq!(BugfixTarget::parse("backend_only"), Some(BugfixTarget::BackendOnly));
+        assert_eq!(BugfixTarget::parse("frontend_only"), Some(BugfixTarget::FrontendOnly));
+        assert_eq!(BugfixTarget::parse("unknown"), None);
+
+        let mut eng = EngineeringState {
+            repo_branch: "council/abcd1234".into(),
+            integration_worktree: Some("/tmp/wt/integration".into()),
+            bugfix_target: BugfixTarget::BackendOnly,
+            ..Default::default()
+        };
+        eng.append_changed_files(["src/main.rs".into(), " ".into(), "src/main.rs".into()]);
+        assert_eq!(eng.changed_files, vec!["src/main.rs"]);
+
+        let v = serde_json::to_value(&eng).unwrap();
+        let back: EngineeringState = serde_json::from_value(v).unwrap();
+        assert_eq!(back, eng);
     }
 }

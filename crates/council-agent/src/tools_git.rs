@@ -418,6 +418,7 @@ mod tests {
             agent_name: "test".to_string(),
             project_id: None,
             run_id: None,
+            workspace_root: None,
         }
     }
 

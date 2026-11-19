@@ -158,6 +158,7 @@ impl AgentLoop {
             agent_name: self.spec.name.clone(),
             project_id,
             run_id,
+            workspace_root: None,
         };
 
         for iteration in 0..MAX_ITERATIONS {

@@ -322,6 +322,7 @@ mod tests {
             agent_name: "researcher".into(),
             project_id,
             run_id: None,
+            workspace_root: None,
         }
     }
 

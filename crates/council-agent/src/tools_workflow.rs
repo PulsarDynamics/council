@@ -409,6 +409,7 @@ mod tests {
             agent_name: "prd_planner".into(),
             project_id,
             run_id,
+            workspace_root: None,
         }
     }
 

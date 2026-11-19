@@ -2,6 +2,8 @@
 //! (`read_file`, `write_file`, `edit_file`, `list_dir`, `run_command`,
 //! `delegate_to`, `ask_user`). The `Designer` agent also gets `search_code`.
 
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
@@ -15,6 +17,7 @@ pub struct ToolContext {
     pub agent_name: String,
     pub project_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
+    pub workspace_root: Option<PathBuf>,
 }
 
 #[async_trait]
