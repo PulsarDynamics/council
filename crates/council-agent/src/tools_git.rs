@@ -416,6 +416,7 @@ mod tests {
         ToolContext {
             session_id: uuid::Uuid::new_v4(),
             agent_name: "test".to_string(),
+            project_id: None,
         }
     }
 

@@ -13,6 +13,8 @@ use axum::{
     Router,
 };
 use council_core::{BoardStore, EventEnvelope};
+use council_knowledge::KnowledgeService;
+use council_store::PgStore;
 use futures::StreamExt;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -56,8 +58,31 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
     pm.start_all(pm_tx);
     spawn_agent_event_logger(&mut pm_rx);
 
+    // Connect optional PostgreSQL store + Qdrant knowledge service.
+    let db_url = std::env::var("COUNCIL_DATABASE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "postgres://council:council@127.0.0.1:5434/council".to_string());
+    let pg_store = match PgStore::connect(&db_url).await {
+        Ok(store) => match store.migrate().await {
+            Ok(()) => {
+                info!("connected to postgres and ran migrations");
+                Some(store)
+            }
+            Err(e) => {
+                warn!(error = %e, "postgres migrations failed; running without durable store");
+                None
+            }
+        },
+        Err(e) => {
+            warn!(error = %e, "postgres unavailable; running without durable store");
+            None
+        }
+    };
+    let knowledge = Arc::new(KnowledgeService::from_env(pg_store.clone()));
+
     // Build the shared state and start forwarding Redis events to it.
-    let state = AppState::with_agents(bus.clone(), board_store, specs);
+    let state = AppState::with_services(bus.clone(), board_store, specs, pg_store, knowledge);
     spawn_event_forwarder(bus.clone(), state.events_tx.clone());
     spawn_event_persister(bus.clone(), state.clone());
     spawn_board_handler(state.clone());
@@ -67,6 +92,9 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
         .route("/health", get(api::health))
         .route("/version", get(api::version))
         .route("/api/agents", get(api::list_agents))
+        .route("/api/projects", get(api::list_projects).post(api::create_project))
+        .route("/api/knowledge/search", post(api::search_knowledge))
+        .route("/api/knowledge/sources", get(api::list_knowledge_sources))
         .route("/api/sessions", get(api::list_sessions).post(api::submit_goal))
         .route("/api/sessions/:id/events", get(api::get_session_events))
         .route("/api/sessions/:id/tasks", get(api::get_session_tasks))

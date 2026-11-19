@@ -929,8 +929,10 @@ impl Tool for GetTaskTool {
 pub fn builtin_tools(
     publisher: Arc<dyn Publisher>,
     store: BoardStore,
+    knowledge: Arc<council_knowledge::KnowledgeService>,
 ) -> Vec<Arc<dyn Tool>> {
     use crate::tools_git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
+    use crate::tools_kb::{KbGetDocumentTool, KbIngestTool, KbListSourcesTool, KbSearchTool};
     use crate::tools_web::{
         open_memory, MemoryDeleteTool, MemoryGetTool, MemoryListTool, MemorySearchTool,
         MemorySetTool, WebSearchTool,
@@ -969,6 +971,11 @@ pub fn builtin_tools(
         Arc::new(CancelTaskTool { publisher }),
         Arc::new(ListTasksTool { store: store.clone() }),
         Arc::new(GetTaskTool { store }),
+        // shared vector knowledge base
+        Arc::new(KbIngestTool { service: knowledge.clone() }),
+        Arc::new(KbSearchTool { service: knowledge.clone() }),
+        Arc::new(KbGetDocumentTool { service: knowledge.clone() }),
+        Arc::new(KbListSourcesTool { service: knowledge }),
     ]
 }
 

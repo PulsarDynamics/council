@@ -148,6 +148,7 @@ impl AgentLoop {
         let tool_ctx = ToolContext {
             session_id: trigger.session_id,
             agent_name: self.spec.name.clone(),
+            project_id: None,
         };
 
         for iteration in 0..MAX_ITERATIONS {

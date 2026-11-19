@@ -24,6 +24,7 @@ mod llm;
 mod session;
 mod tools;
 mod tools_git;
+mod tools_kb;
 mod tools_web;
 
 use bus::AgentBus;
@@ -68,7 +69,24 @@ pub async fn run(config_path: &Path) -> Result<()> {
 
     let publisher: Arc<dyn Publisher> = Arc::new(RedisPublisher::new(&redis_url).await?);
     let board_store = BoardStore::connect(&redis_url).await?;
-    let all_tools = builtin_tools(publisher.clone(), board_store);
+    let pg_store = match std::env::var("COUNCIL_DATABASE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+    {
+        Some(db_url) => match council_store::PgStore::connect(&db_url).await {
+            Ok(store) => Some(store),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "postgres unavailable for agent knowledge metadata; continuing without pg_store"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let knowledge = Arc::new(council_knowledge::KnowledgeService::from_env(pg_store));
+    let all_tools = builtin_tools(publisher.clone(), board_store, knowledge);
     let tools = filter_tools(all_tools, &spec.tools.allowed);
 
     let registry = ProviderRegistry::new();

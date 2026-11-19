@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 council-core = { workspace = true }
+council-knowledge = { workspace = true }
+council-store = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

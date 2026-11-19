@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -18,6 +18,8 @@ use council_core::{
     channels, default_providers_path, ControlEnvelope, ControlEvent, Event, EventEnvelope,
     ProviderEntry, ProviderKind, ProvidersFile, Session,
 };
+use council_knowledge::{KnowledgeError, SearchFilter, SearchHit, SourceSummary, SourceType};
+use council_store::{NewProject, PgStore, Project};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -533,6 +535,163 @@ pub async fn cancel_session(
     }))
 }
 
+// ---------------- projects & knowledge base ----------------
+
+fn require_pg_store(state: &AppState) -> Result<&PgStore, (StatusCode, String)> {
+    state.pg_store.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL store unavailable; set COUNCIL_DATABASE_URL and ensure Postgres is running"
+                .into(),
+        )
+    })
+}
+
+fn parse_source_type_opt(raw: Option<&str>) -> Result<Option<SourceType>, (StatusCode, String)> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    SourceType::parse(val).map(Some).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid source_type {val:?}; expected web|pdf|markdown|code|artifact"),
+        )
+    })
+}
+
+fn knowledge_err(e: KnowledgeError) -> (StatusCode, String) {
+    match e {
+        KnowledgeError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
+        other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListProjectsQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// GET /api/projects — list recent durable projects stored in PostgreSQL.
+pub async fn list_projects(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListProjectsQuery>,
+) -> Result<Json<Vec<Project>>, (StatusCode, String)> {
+    let pg = require_pg_store(&state)?;
+    let projects = pg
+        .list_projects(query.limit.unwrap_or(50))
+        .await
+        .map_err(internal)?;
+    Ok(Json(projects))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProjectRequest {
+    pub name: String,
+    pub idea: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub qdrant_collection: Option<String>,
+}
+
+/// POST /api/projects — create a project and assign its Qdrant collection.
+pub async fn create_project(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateProjectRequest>,
+) -> Result<(StatusCode, Json<Project>), (StatusCode, String)> {
+    let name = req.name.trim().to_string();
+    let idea = req.idea.trim().to_string();
+    if name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "name must not be empty".into()));
+    }
+    if idea.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "idea must not be empty".into()));
+    }
+    let pg = require_pg_store(&state)?;
+    let project = pg
+        .create_project(NewProject {
+            name,
+            idea,
+            repo_path: req.repo_path,
+            base_branch: req.base_branch,
+            qdrant_collection: req.qdrant_collection,
+        })
+        .await
+        .map_err(internal)?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchKnowledgeRequest {
+    pub collection: String,
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub source_type: Option<String>,
+    #[serde(default)]
+    pub doc_id: Option<Uuid>,
+    #[serde(default)]
+    pub ingested_by: Option<String>,
+}
+
+/// POST /api/knowledge/search — run hybrid dense + sparse RRF search against Qdrant.
+pub async fn search_knowledge(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SearchKnowledgeRequest>,
+) -> Result<Json<Vec<SearchHit>>, (StatusCode, String)> {
+    let collection = req.collection.trim();
+    if collection.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "collection must not be empty".into()));
+    }
+    let source_type = parse_source_type_opt(req.source_type.as_deref())?;
+    let hits = state
+        .knowledge
+        .search(
+            collection,
+            &req.query,
+            SearchFilter {
+                source_type,
+                doc_id: req.doc_id,
+                ingested_by: req.ingested_by,
+            },
+            req.limit.unwrap_or(8).clamp(1, 50),
+        )
+        .await
+        .map_err(knowledge_err)?;
+    Ok(Json(hits))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListKnowledgeSourcesQuery {
+    pub collection: String,
+    #[serde(default)]
+    pub source_type: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// GET /api/knowledge/sources — list documents indexed in `collection`.
+pub async fn list_knowledge_sources(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListKnowledgeSourcesQuery>,
+) -> Result<Json<Vec<SourceSummary>>, (StatusCode, String)> {
+    let collection = query.collection.trim();
+    if collection.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "collection must not be empty".into()));
+    }
+    let source_type = parse_source_type_opt(query.source_type.as_deref())?;
+    let sources = state
+        .knowledge
+        .list_sources(collection, source_type, query.limit.unwrap_or(50).clamp(1, 500))
+        .await
+        .map_err(knowledge_err)?;
+    Ok(Json(sources))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +725,16 @@ mod tests {
         assert_eq!(dto.provider, "openai");
         assert_eq!(dto.model, "gpt-4o");
         assert_eq!(dto.tools, vec!["list_dir", "read_file"]);
+    }
+
+    #[test]
+    fn parse_source_type_opt_accepts_known_and_rejects_unknown() {
+        assert_eq!(parse_source_type_opt(None).unwrap(), None);
+        assert_eq!(parse_source_type_opt(Some(" ")).unwrap(), None);
+        assert_eq!(
+            parse_source_type_opt(Some("markdown")).unwrap(),
+            Some(SourceType::Markdown)
+        );
+        assert!(parse_source_type_opt(Some("spreadsheet")).is_err());
     }
 }

@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use council_core::{AgentSpec, BoardStore};
+use council_knowledge::KnowledgeService;
+use council_store::PgStore;
 use tokio::sync::broadcast;
 
 use crate::bus::Bus;
@@ -16,6 +18,8 @@ pub struct AppState {
     pub bus: Bus,
     pub board_store: BoardStore,
     pub agents: Vec<AgentSpec>,
+    pub pg_store: Option<PgStore>,
+    pub knowledge: Arc<KnowledgeService>,
     /// Sender for the in-process event broadcast. Every Redis event the
     /// orchestrator receives is also pushed here so WS clients can read it.
     pub events_tx: broadcast::Sender<council_core::EventEnvelope>,
@@ -31,11 +35,24 @@ impl AppState {
         board_store: BoardStore,
         agents: Vec<AgentSpec>,
     ) -> Arc<Self> {
+        let knowledge = Arc::new(KnowledgeService::from_env(None));
+        Self::with_services(bus, board_store, agents, None, knowledge)
+    }
+
+    pub fn with_services(
+        bus: Bus,
+        board_store: BoardStore,
+        agents: Vec<AgentSpec>,
+        pg_store: Option<PgStore>,
+        knowledge: Arc<KnowledgeService>,
+    ) -> Arc<Self> {
         let (events_tx, _rx) = broadcast::channel(WS_BROADCAST_CAPACITY);
         Arc::new(Self {
             bus,
             board_store,
             agents,
+            pg_store,
+            knowledge,
             events_tx,
         })
     }
