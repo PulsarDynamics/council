@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use council_knowledge::{
-    IngestRequest, KnowledgeService, LocalHashEmbedder, QdrantBackend, SearchFilter, SourceType,
+    IngestRequest, KnowledgeBackend, KnowledgePoint, KnowledgeService, LocalHashEmbedder,
+    PointPayload, QdrantBackend, SearchFilter, SourceType, SparseVector,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -134,4 +136,117 @@ async fn qdrant_hybrid_ingest_search_and_citations() {
         .delete_collection(&collection)
         .await
         .expect("cleanup collection");
+}
+
+#[tokio::test]
+async fn qdrant_multivector_maxsim_two_stage_rerank() {
+    let url = qdrant_url();
+    let backend = QdrantBackend::new(&url, None);
+    if !backend.ready().await {
+        eprintln!("skipping qdrant_multivector test: Qdrant not reachable at {url}");
+        return;
+    }
+
+    let collection = format!("test_council_mv_{}", Uuid::new_v4());
+    backend
+        .ensure_collection(&collection, 4, Some(4))
+        .await
+        .expect("ensure colbert collection");
+
+    let doc_exact = Uuid::new_v4();
+    let doc_other = Uuid::new_v4();
+    let now = Utc::now();
+
+    backend
+        .upsert_points(
+            &collection,
+            vec![
+                KnowledgePoint {
+                    id: Uuid::new_v4(),
+                    dense: vec![1.0, 0.0, 0.0, 0.0],
+                    sparse: SparseVector {
+                        indices: vec![1],
+                        values: vec![1.0],
+                    },
+                    multivector: Some(vec![
+                        vec![0.0, 1.0, 0.0, 0.0],
+                        vec![0.0, 0.0, 1.0, 0.0],
+                    ]),
+                    payload: PointPayload {
+                        doc_id: doc_other,
+                        project_id: None,
+                        session_id: None,
+                        source_type: SourceType::Pdf,
+                        source_uri: "deck/other.pdf".into(),
+                        title: "Other Deck".into(),
+                        chunk_index: 0,
+                        page: Some(1),
+                        line_start: None,
+                        line_end: None,
+                        section: None,
+                        bbox: None,
+                        text: "Unrelated token vectors".into(),
+                        metadata: json!({}),
+                        ingested_by: "tester".into(),
+                        ingested_at: now,
+                    },
+                },
+                KnowledgePoint {
+                    id: Uuid::new_v4(),
+                    dense: vec![0.9, 0.1, 0.0, 0.0],
+                    sparse: SparseVector {
+                        indices: vec![1],
+                        values: vec![1.0],
+                    },
+                    multivector: Some(vec![
+                        vec![0.0, 0.0, 0.0, 1.0],
+                        vec![1.0, 0.0, 0.0, 0.0],
+                    ]),
+                    payload: PointPayload {
+                        doc_id: doc_exact,
+                        project_id: None,
+                        session_id: None,
+                        source_type: SourceType::Pdf,
+                        source_uri: "deck/exact.pdf".into(),
+                        title: "Exact Deck".into(),
+                        chunk_index: 0,
+                        page: Some(2),
+                        line_start: None,
+                        line_end: None,
+                        section: None,
+                        bbox: Some([10.0, 20.0, 200.0, 100.0]),
+                        text: "Exact MaxSim match".into(),
+                        metadata: json!({}),
+                        ingested_by: "tester".into(),
+                        ingested_at: now,
+                    },
+                },
+            ],
+        )
+        .await
+        .expect("upsert multivector points");
+
+    let hits = backend
+        .query_hybrid(
+            &collection,
+            vec![1.0, 0.0, 0.0, 0.0],
+            SparseVector {
+                indices: vec![1],
+                values: vec![1.0],
+            },
+            Some(vec![vec![0.0, 0.0, 0.0, 1.0], vec![1.0, 0.0, 0.0, 0.0]]),
+            &SearchFilter::default(),
+            2,
+        )
+        .await
+        .expect("two-stage maxsim query");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].citation.doc_id, doc_exact);
+    assert_eq!(hits[0].citation.page, Some(2));
+    assert_eq!(hits[0].citation.bbox, Some([10.0, 20.0, 200.0, 100.0]));
+
+    backend
+        .delete_collection(&collection)
+        .await
+        .expect("cleanup mv collection");
 }

@@ -28,6 +28,8 @@ pub struct KnowledgePoint {
     pub id: Uuid,
     pub dense: Vec<f32>,
     pub sparse: SparseVector,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multivector: Option<Vec<Vec<f32>>>,
     pub payload: PointPayload,
 }
 
@@ -92,9 +94,14 @@ impl PointPayload {
 /// Pluggable vector knowledge store backend.
 #[async_trait]
 pub trait KnowledgeBackend: Send + Sync {
-    /// Ensure `collection` exists with matching dense dimensions and sparse IDF config.
-    async fn ensure_collection(&self, collection: &str, dense_dim: usize)
-        -> Result<(), KnowledgeError>;
+    /// Ensure `collection` exists with matching dense dimensions, sparse IDF config,
+    /// and optional `"colbert"` multi-vector (`MaxSim` + binary quantization) schema.
+    async fn ensure_collection(
+        &self,
+        collection: &str,
+        dense_dim: usize,
+        multivector_dim: Option<usize>,
+    ) -> Result<(), KnowledgeError>;
 
     /// Upsert a batch of points into `collection`.
     async fn upsert_points(
@@ -106,12 +113,13 @@ pub trait KnowledgeBackend: Send + Sync {
     /// Delete all points belonging to `doc_id`.
     async fn delete_by_doc_id(&self, collection: &str, doc_id: Uuid) -> Result<(), KnowledgeError>;
 
-    /// Run a hybrid dense + sparse RRF query against `collection`.
+    /// Run a hybrid dense + sparse RRF query (plus optional stage-2 `"colbert"` `MaxSim` rerank).
     async fn query_hybrid(
         &self,
         collection: &str,
         dense: Vec<f32>,
         sparse: SparseVector,
+        query_multivector: Option<Vec<Vec<f32>>>,
         filter: &SearchFilter,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError>;
@@ -254,6 +262,7 @@ impl KnowledgeBackend for QdrantBackend {
         &self,
         collection: &str,
         dense_dim: usize,
+        multivector_dim: Option<usize>,
     ) -> Result<(), KnowledgeError> {
         let url = format!("{}/collections/{collection}", self.base_url);
         let resp = self.with_auth(self.http.get(&url)).send().await?;
@@ -277,13 +286,29 @@ impl KnowledgeBackend for QdrantBackend {
             return Err(qdrant_err("GET", &url, resp).await);
         }
 
+        let mut vectors = serde_json::Map::new();
+        vectors.insert(
+            "dense".into(),
+            json!({
+                "size": dense_dim,
+                "distance": "Cosine"
+            }),
+        );
+        if let Some(mv_dim) = multivector_dim {
+            vectors.insert(
+                "colbert".into(),
+                json!({
+                    "size": mv_dim,
+                    "distance": "Cosine",
+                    "multivector_config": { "comparator": "max_sim" },
+                    "hnsw_config": { "m": 0 },
+                    "quantization_config": { "binary": { "always_ram": true } }
+                }),
+            );
+        }
+
         let body = json!({
-            "vectors": {
-                "dense": {
-                    "size": dense_dim,
-                    "distance": "Cosine"
-                }
-            },
+            "vectors": Value::Object(vectors),
             "sparse_vectors": {
                 "sparse": {
                     "modifier": "idf"
@@ -299,7 +324,7 @@ impl KnowledgeBackend for QdrantBackend {
         if !create_resp.status().is_success() {
             return Err(qdrant_err("PUT", &url, create_resp).await);
         }
-        debug!(collection, dense_dim, "created Qdrant hybrid collection");
+        debug!(collection, dense_dim, ?multivector_dim, "created Qdrant hybrid collection");
         self.create_payload_indexes(collection).await;
         Ok(())
     }
@@ -326,6 +351,11 @@ impl KnowledgeBackend for QdrantBackend {
                             "values": p.sparse.values,
                         }),
                     );
+                }
+                if let Some(mv) = p.multivector {
+                    if !mv.is_empty() {
+                        vector.insert("colbert".into(), json!(mv));
+                    }
                 }
                 json!({
                     "id": p.id,
@@ -377,6 +407,7 @@ impl KnowledgeBackend for QdrantBackend {
         collection: &str,
         dense: Vec<f32>,
         sparse: SparseVector,
+        query_multivector: Option<Vec<Vec<f32>>>,
         filter: &SearchFilter,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
@@ -384,41 +415,80 @@ impl KnowledgeBackend for QdrantBackend {
         let prefetch_limit = (limit * 4).max(20);
         let filter_json = build_filter(filter);
 
-        let body = if sparse.indices.is_empty() {
+        let build_dense_prefetch = |lim: usize| {
             let mut obj = json!({
-                "query": dense,
+                "query": dense.clone(),
                 "using": "dense",
-                "limit": limit,
-                "with_payload": true,
+                "limit": lim,
             });
-            if let Some(f) = filter_json {
-                obj["filter"] = f;
+            if let Some(ref f) = filter_json {
+                obj["filter"] = f.clone();
             }
             obj
-        } else {
-            let mut dense_prefetch = json!({
-                "query": dense,
-                "using": "dense",
-                "limit": prefetch_limit,
-            });
-            let mut sparse_prefetch = json!({
+        };
+
+        let build_sparse_prefetch = |lim: usize| {
+            let mut obj = json!({
                 "query": {
-                    "indices": sparse.indices,
-                    "values": sparse.values,
+                    "indices": sparse.indices.clone(),
+                    "values": sparse.values.clone(),
                 },
                 "using": "sparse",
-                "limit": prefetch_limit,
+                "limit": lim,
             });
-            if let Some(f) = filter_json {
-                dense_prefetch["filter"] = f.clone();
-                sparse_prefetch["filter"] = f;
+            if let Some(ref f) = filter_json {
+                obj["filter"] = f.clone();
             }
-            json!({
-                "prefetch": [dense_prefetch, sparse_prefetch],
-                "query": { "fusion": "rrf" },
-                "limit": limit,
-                "with_payload": true,
-            })
+            obj
+        };
+
+        let body = match query_multivector.filter(|mv| !mv.is_empty()) {
+            Some(mv) => {
+                let rerank_limit = (limit * 3).max(20);
+                let inner_stage = if sparse.indices.is_empty() {
+                    build_dense_prefetch(rerank_limit)
+                } else {
+                    json!({
+                        "prefetch": [
+                            build_dense_prefetch(prefetch_limit),
+                            build_sparse_prefetch(prefetch_limit),
+                        ],
+                        "query": { "fusion": "rrf" },
+                        "limit": rerank_limit,
+                    })
+                };
+                json!({
+                    "prefetch": [inner_stage],
+                    "query": mv,
+                    "using": "colbert",
+                    "limit": limit,
+                    "with_payload": true,
+                })
+            }
+            None => {
+                if sparse.indices.is_empty() {
+                    let mut obj = json!({
+                        "query": dense,
+                        "using": "dense",
+                        "limit": limit,
+                        "with_payload": true,
+                    });
+                    if let Some(f) = filter_json {
+                        obj["filter"] = f;
+                    }
+                    obj
+                } else {
+                    json!({
+                        "prefetch": [
+                            build_dense_prefetch(prefetch_limit),
+                            build_sparse_prefetch(prefetch_limit),
+                        ],
+                        "query": { "fusion": "rrf" },
+                        "limit": limit,
+                        "with_payload": true,
+                    })
+                }
+            }
         };
 
         let url = format!("{}/collections/{collection}/points/query", self.base_url);
@@ -611,7 +681,10 @@ mod tests {
             .await;
 
         let backend = QdrantBackend::new(server.uri(), None);
-        backend.ensure_collection("col_1", 384).await.expect("create");
+        backend
+            .ensure_collection("col_1", 384, None)
+            .await
+            .expect("create");
 
         // Second call: GET returns mismatched dimension 768 -> DimensionMismatch.
         Mock::given(method("GET"))
@@ -624,7 +697,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = backend.ensure_collection("col_1", 384).await.unwrap_err();
+        let err = backend
+            .ensure_collection("col_1", 384, None)
+            .await
+            .unwrap_err();
         assert!(matches!(
             err,
             KnowledgeError::DimensionMismatch {
@@ -691,6 +767,7 @@ mod tests {
                         indices: vec![42],
                         values: vec![1.0],
                     },
+                    multivector: None,
                     payload: PointPayload {
                         doc_id,
                         project_id: None,
@@ -722,6 +799,7 @@ mod tests {
                     indices: vec![42],
                     values: vec![1.0],
                 },
+                None,
                 &SearchFilter::default(),
                 5,
             )
@@ -732,5 +810,80 @@ mod tests {
         assert_eq!(hits[0].citation.source_uri, "docs/SPEC.md");
         assert_eq!(hits[0].citation.line_start, Some(10));
         assert_eq!(hits[0].citation.section.as_deref(), Some("# Architecture"));
+    }
+
+    #[tokio::test]
+    async fn ensure_collection_and_query_support_colbert_multivector_maxsim() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/collections/col_mv"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/collections/col_mv"))
+            .and(body_partial_json(json!({
+                "vectors": {
+                    "dense": { "size": 384, "distance": "Cosine" },
+                    "colbert": {
+                        "size": 128,
+                        "distance": "Cosine",
+                        "multivector_config": { "comparator": "max_sim" },
+                        "hnsw_config": { "m": 0 },
+                        "quantization_config": { "binary": { "always_ram": true } }
+                    }
+                },
+                "sparse_vectors": { "sparse": { "modifier": "idf" } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "result": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/collections/col_mv/index"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "result": true })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/collections/col_mv/points/query"))
+            .and(body_partial_json(json!({
+                "using": "colbert",
+                "with_payload": true,
+                "prefetch": [{
+                    "query": { "fusion": "rrf" }
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": { "points": [] }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let backend = QdrantBackend::new(server.uri(), None);
+        backend
+            .ensure_collection("col_mv", 384, Some(128))
+            .await
+            .expect("create colbert collection");
+
+        let hits = backend
+            .query_hybrid(
+                "col_mv",
+                vec![0.1; 384],
+                SparseVector {
+                    indices: vec![7],
+                    values: vec![1.0],
+                },
+                Some(vec![vec![0.2; 128], vec![0.3; 128]]),
+                &SearchFilter::default(),
+                5,
+            )
+            .await
+            .expect("two-stage query");
+        assert!(hits.is_empty());
     }
 }
