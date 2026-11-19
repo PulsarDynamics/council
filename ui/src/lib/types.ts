@@ -185,6 +185,208 @@ export interface ForkSessionRequest {
 	agent: string;
 }
 
+export type BugfixTarget = 'both' | 'backend_only' | 'frontend_only';
+export type PrdStatus = 'pending' | 'approved' | 'rejected';
+export type QaEscalationAction = 'retry' | 'abort';
+export type SourceType = 'web' | 'pdf' | 'markdown' | 'code' | 'artifact';
+
+export interface Project {
+	id: string;
+	name: string;
+	idea: string;
+	repo_path: string | null;
+	base_branch: string;
+	qdrant_collection: string;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface CreateProjectRequest {
+	name: string;
+	idea: string;
+	repo_path?: string;
+	base_branch?: string;
+	qdrant_collection?: string;
+}
+
+export interface CompanyState {
+	project_id: string;
+	idea: string;
+	market_research_summary: string;
+	research_collection_id: string;
+	prd_artifact_id: string | null;
+	prd_markdown: string;
+	prd_status: PrdStatus;
+	human_feedback: string | null;
+	repo_path: string | null;
+	repo_branch: string;
+	architecture_spec: string;
+	api_contract: string;
+	changed_files: string[];
+	qa_passed: boolean;
+	qa_error_trace: string | null;
+	retry_count: number;
+	max_retries: number;
+}
+
+export interface EngineeringState {
+	prd_markdown: string;
+	repo_branch: string;
+	architecture_spec: string;
+	api_contract: string;
+	qa_error_trace: string | null;
+	changed_files: string[];
+	bugfix_target: BugfixTarget;
+	integration_worktree: string | null;
+	backend_branch: string | null;
+	frontend_branch: string | null;
+	backend_worktree: string | null;
+	frontend_worktree: string | null;
+	backend_summary: string | null;
+	frontend_summary: string | null;
+	backend_done: boolean;
+	frontend_done: boolean;
+}
+
+export interface WorkflowRunRecord {
+	id: string;
+	project_id: string;
+	session_id: string;
+	template: string;
+	current_stage: WorkflowStage;
+	status: WorkflowStatus;
+	company_state: CompanyState;
+	engineering_state: EngineeringState | null;
+	retry_count: number;
+	max_retries: number;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface WorkflowCheckpointRecord {
+	id: string;
+	run_id: string;
+	seq: number;
+	stage: WorkflowStage;
+	state_snapshot: unknown;
+	created_at: string;
+}
+
+export interface HumanInterruptRecord {
+	id: string;
+	run_id: string;
+	session_id: string;
+	kind: InterruptKind;
+	payload: unknown;
+	status: string;
+	decision: unknown | null;
+	created_at: string;
+	resolved_at: string | null;
+}
+
+export interface ArtifactRecord {
+	id: string;
+	run_id: string;
+	kind: ArtifactKind;
+	version: number;
+	title: string;
+	content_md: string;
+	created_by: string;
+	created_at: string;
+}
+
+export interface StartWorkflowRequest {
+	project_id?: string;
+	name?: string;
+	idea?: string;
+	repo_path?: string;
+	base_branch?: string;
+	template?: string;
+	max_retries?: number;
+}
+
+export type ResumeWorkflowRequest =
+	| {
+			interrupt_id?: string;
+			kind: 'prd_review';
+			approved: boolean;
+			feedback?: string;
+	  }
+	| {
+			interrupt_id?: string;
+			kind: 'qa_escalation';
+			action: QaEscalationAction;
+			guidance?: string;
+	  }
+	| {
+			interrupt_id?: string;
+			kind: 'ask_user';
+			answer: string;
+	  };
+
+export interface Citation {
+	doc_id: string;
+	source_type: SourceType;
+	source_uri: string;
+	title: string;
+	chunk_index: number;
+	page?: number;
+	line_start?: number;
+	line_end?: number;
+	section?: string;
+	bbox?: [number, number, number, number];
+}
+
+export interface SearchHit {
+	score: number;
+	text: string;
+	citation: Citation;
+	ingested_by: string;
+	ingested_at: string;
+}
+
+export interface SourceSummary {
+	doc_id: string;
+	title: string;
+	source_uri: string;
+	source_type: SourceType;
+	chunk_count: number;
+	ingested_by: string;
+	ingested_at: string;
+}
+
+export interface IngestResult {
+	doc_id: string;
+	collection: string;
+	source_uri: string;
+	chunk_count: number;
+	skipped_unchanged: boolean;
+}
+
+export interface SearchKnowledgeRequest {
+	collection: string;
+	query: string;
+	limit?: number;
+	source_type?: SourceType;
+	doc_id?: string;
+	ingested_by?: string;
+}
+
+/// True if `env` carries a workflow, interrupt, or artifact wire event.
+export function isWorkflowEvent(env: EventEnvelope): boolean {
+	const t = env.event.kind.type;
+	return (
+		t === 'workflow_started' ||
+		t === 'workflow_stage_assigned' ||
+		t === 'workflow_stage_changed' ||
+		t === 'workflow_completed' ||
+		t === 'workflow_failed' ||
+		t === 'interrupt_requested' ||
+		t === 'interrupt_resolved' ||
+		t === 'artifact_created'
+	);
+}
+
 /// True if `env` carries a task event (any of the six task_* kinds).
 export function isTaskEvent(env: EventEnvelope): boolean {
 	const t = env.event.kind.type;

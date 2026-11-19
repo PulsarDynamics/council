@@ -12,14 +12,21 @@ import type { AgentDto } from './api';
 export interface AgentWithAccent extends AgentSummary {
 	accent: string;
 	id: string; // lowercased name; matches our `agent_status` event `agent` field
+	sandboxEnabled?: boolean;
+	sandboxImage?: string;
 }
 
 const accentByName: Record<string, string> = {
 	planner: 'var(--agent-planner)',
 	designer: 'var(--agent-designer)',
 	implementer: 'var(--agent-implementer)',
-	// Fallback for unrecognized agents / the "council" pseudo-agent.
-	// Council Chamber-1 uses a muted color here.
+	market_researcher: 'var(--agent-market_researcher)',
+	prd_planner: 'var(--agent-prd_planner)',
+	architect: 'var(--agent-architect)',
+	backend_dev: 'var(--agent-backend_dev)',
+	frontend_dev: 'var(--agent-frontend_dev)',
+	integrator: 'var(--agent-integrator)',
+	qa_runner: 'var(--agent-qa_runner)'
 };
 
 export function accentOf(agent: string | null | undefined): string {
@@ -37,9 +44,16 @@ export const agentsWithAccent: AgentWithAccent[] = agents.map((a) => ({
 	accent: accentOf(a.name),
 }));
 
-const roleByName: Record<string, string> = Object.fromEntries(
-	agents.map((a) => [a.name.toLowerCase(), a.role])
-);
+const roleByName: Record<string, string> = {
+	...Object.fromEntries(agents.map((a) => [a.name.toLowerCase(), a.role])),
+	market_researcher: 'Web search + Qdrant RAG synthesis',
+	prd_planner: 'Product requirements & stories',
+	architect: 'Repo layout + API contract',
+	backend_dev: 'Backend services (-be worktree)',
+	frontend_dev: 'Frontend UI (-fe worktree)',
+	integrator: 'Merge worktrees + smoke build',
+	qa_runner: 'Build, lint & test verification'
+};
 
 function titleCase(s: string): string {
 	return s ? s[0].toUpperCase() + s.slice(1) : s;
@@ -56,6 +70,8 @@ export function toAgentsWithAccent(dtos: AgentDto[]): AgentWithAccent[] {
 			subscribes: d.subscribes,
 			publishes: d.publishes,
 			accent: accentOf(d.name),
+			sandboxEnabled: d.sandbox_enabled,
+			sandboxImage: d.sandbox_image
 		};
 	});
 }

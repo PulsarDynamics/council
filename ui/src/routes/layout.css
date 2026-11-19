@@ -38,6 +38,13 @@
 	--color-agent-designer: var(--agent-designer);
 	--color-agent-implementer: var(--agent-implementer);
 	--color-agent-council: var(--agent-council);
+	--color-agent-market_researcher: var(--agent-market_researcher);
+	--color-agent-prd_planner: var(--agent-prd_planner);
+	--color-agent-architect: var(--agent-architect);
+	--color-agent-backend_dev: var(--agent-backend_dev);
+	--color-agent-frontend_dev: var(--agent-frontend_dev);
+	--color-agent-integrator: var(--agent-integrator);
+	--color-agent-qa_runner: var(--agent-qa_runner);
 
 	--font-mono:
 		'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace;
@@ -87,11 +94,70 @@
 	--input: oklch(0.29 0.012 260);
 	--ring: oklch(0.82 0.16 88);
 
-	/* Per-agent accents. Keep these in sync with agents.ts's accent field. */
+	/* Per-agent accents. Keep these in sync with agentColors.ts. */
 	--agent-planner: oklch(0.84 0.15 88); /* warm amber, matches primary */
 	--agent-designer: oklch(0.78 0.14 195); /* cyan */
 	--agent-implementer: oklch(0.78 0.16 145); /* green */
 	--agent-council: oklch(0.66 0.015 258); /* muted */
+	--agent-market_researcher: oklch(0.77 0.14 175); /* teal */
+	--agent-prd_planner: oklch(0.82 0.15 72); /* honey amber */
+	--agent-architect: oklch(0.78 0.15 225); /* steel sky */
+	--agent-backend_dev: oklch(0.76 0.15 150); /* emerald */
+	--agent-frontend_dev: oklch(0.78 0.15 295); /* violet */
+	--agent-integrator: oklch(0.80 0.15 48); /* copper orange */
+	--agent-qa_runner: oklch(0.74 0.17 15); /* coral crimson */
+}
+
+/* Native top-layer modal scroll containment (dialog guide). */
+dialog:modal {
+	overscroll-behavior: contain;
+}
+dialog::backdrop {
+	background: oklch(0.08 0.008 260 / 0.72);
+	backdrop-filter: blur(4px);
+	overflow: hidden;
+	overscroll-behavior: contain;
+}
+
+/* Defer invalid form styling until user interaction (blur or failed submit). */
+:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) {
+	border-color: var(--destructive);
+}
+.field-error {
+	display: none;
+	color: oklch(0.78 0.14 22);
+	font-size: 0.75rem;
+	margin-top: 0.35rem;
+}
+:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) + .field-error {
+	display: block;
+}
+
+/* Accessible forced-colors-safe tab underline (WCAG 1.4.1). */
+[role='tab'] {
+	position: relative;
+}
+[role='tab'][aria-selected='true'] {
+	color: var(--foreground);
+}
+[role='tab'][aria-selected='true']::after {
+	content: '';
+	position: absolute;
+	inset: auto 0 0;
+	border-block-end: 2px solid var(--primary);
+}
+
+/* Screen-reader live region without layout impact. */
+.visually-hidden:where(:not(:focus-within, :active)) {
+	position: absolute !important;
+	clip-path: inset(50%) !important;
+	overflow: hidden !important;
+	width: 1px !important;
+	height: 1px !important;
+	margin: -1px !important;
+	padding: 0 !important;
+	border: 0 !important;
+	white-space: nowrap !important;
 }
 
 html,

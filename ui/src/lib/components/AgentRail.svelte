@@ -69,9 +69,19 @@
 							)}
 							style="background-color: {live ? accent : ''}"
 						></span>
-						<span class="font-mono text-[13px] font-medium" style="color: {accent}">
+						<span class="min-w-0 truncate font-mono text-[13px] font-medium" style="color: {accent}">
 							{agent.name}
 						</span>
+						{#if agent.sandboxEnabled}
+							<span
+								class="border-border bg-muted/70 text-muted-foreground ml-auto rounded-sm border px-1 py-px font-mono text-[9px] tracking-wider uppercase"
+								title={agent.sandboxImage
+									? `Docker sandbox: ${agent.sandboxImage}`
+									: 'Docker sandbox enabled'}
+							>
+								sbx
+							</span>
+						{/if}
 					</div>
 					<p class="text-muted-foreground mt-1 pl-4 text-[11px] leading-tight">
 						{roleFor(agent)}

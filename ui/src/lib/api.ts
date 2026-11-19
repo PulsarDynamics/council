@@ -4,7 +4,26 @@
 // UI is previewable without a running orchestrator). The orchestrator itself
 // runs at the URL the Vite dev server proxies /api and /ws to.
 
-import type { Event, EventEnvelope, ForkSessionRequest, Task } from './types';
+import type {
+	ArtifactKind,
+	ArtifactRecord,
+	CreateProjectRequest,
+	Event,
+	EventEnvelope,
+	ForkSessionRequest,
+	HumanInterruptRecord,
+	IngestResult,
+	Project,
+	ResumeWorkflowRequest,
+	SearchHit,
+	SearchKnowledgeRequest,
+	SourceSummary,
+	SourceType,
+	StartWorkflowRequest,
+	Task,
+	WorkflowCheckpointRecord,
+	WorkflowRunRecord
+} from './types';
 import { startMockStream } from './mock';
 
 const ORCHESTRATOR_BASE: string = (import.meta.env.VITE_COUNCIL_API as string | undefined) ?? '';
@@ -163,6 +182,176 @@ export async function forkSession(
 		const text = await res.text();
 		throw new Error(`fork failed: ${res.status} ${text}`);
 	}
+	return res.json();
+}
+
+// ---------------- projects, workflows & HITL ----------------
+
+async function readErrorText(res: Response): Promise<string> {
+	try {
+		return await res.text();
+	} catch {
+		return res.statusText;
+	}
+}
+
+export async function listProjects(limit = 50): Promise<Project[]> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/projects?limit=${encodeURIComponent(limit)}`);
+	if (!res.ok) throw new Error(`list projects failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function createProject(req: CreateProjectRequest): Promise<Project> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/projects`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(req)
+	});
+	if (!res.ok) throw new Error(`create project failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function listWorkflows(params?: {
+	project_id?: string;
+	limit?: number;
+}): Promise<WorkflowRunRecord[]> {
+	const qs = new URLSearchParams();
+	if (params?.project_id) qs.set('project_id', params.project_id);
+	if (params?.limit) qs.set('limit', String(params.limit));
+	const suffix = qs.toString() ? `?${qs.toString()}` : '';
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/workflows${suffix}`);
+	if (!res.ok) throw new Error(`list workflows failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function startWorkflow(req: StartWorkflowRequest): Promise<WorkflowRunRecord> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/workflows`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(req)
+	});
+	if (!res.ok) throw new Error(`start workflow failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function getWorkflow(id: string): Promise<WorkflowRunRecord> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/workflows/${encodeURIComponent(id)}`);
+	if (!res.ok) throw new Error(`get workflow failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function listWorkflowCheckpoints(id: string): Promise<WorkflowCheckpointRecord[]> {
+	const res = await fetch(
+		`${ORCHESTRATOR_BASE}/api/workflows/${encodeURIComponent(id)}/checkpoints`
+	);
+	if (!res.ok) {
+		throw new Error(`list checkpoints failed: ${res.status} ${await readErrorText(res)}`);
+	}
+	return res.json();
+}
+
+export async function listWorkflowArtifacts(
+	id: string,
+	kind?: ArtifactKind
+): Promise<ArtifactRecord[]> {
+	const suffix = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+	const res = await fetch(
+		`${ORCHESTRATOR_BASE}/api/workflows/${encodeURIComponent(id)}/artifacts${suffix}`
+	);
+	if (!res.ok) {
+		throw new Error(`list artifacts failed: ${res.status} ${await readErrorText(res)}`);
+	}
+	return res.json();
+}
+
+export async function listWorkflowInterrupts(
+	id: string,
+	status?: string
+): Promise<HumanInterruptRecord[]> {
+	const suffix = status ? `?status=${encodeURIComponent(status)}` : '';
+	const res = await fetch(
+		`${ORCHESTRATOR_BASE}/api/workflows/${encodeURIComponent(id)}/interrupts${suffix}`
+	);
+	if (!res.ok) {
+		throw new Error(`list interrupts failed: ${res.status} ${await readErrorText(res)}`);
+	}
+	return res.json();
+}
+
+export async function resumeWorkflow(
+	id: string,
+	req: ResumeWorkflowRequest
+): Promise<WorkflowRunRecord> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/workflows/${encodeURIComponent(id)}/resume`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(req)
+	});
+	if (!res.ok) throw new Error(`resume workflow failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+// ---------------- knowledge base (Qdrant hybrid search + upload) ----------------
+
+export async function searchKnowledge(req: SearchKnowledgeRequest): Promise<SearchHit[]> {
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/knowledge/search`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(req)
+	});
+	if (!res.ok) throw new Error(`knowledge search failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function listKnowledgeSources(params: {
+	collection: string;
+	source_type?: SourceType;
+	limit?: number;
+}): Promise<SourceSummary[]> {
+	const qs = new URLSearchParams({ collection: params.collection });
+	if (params.source_type) qs.set('source_type', params.source_type);
+	if (params.limit) qs.set('limit', String(params.limit));
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/knowledge/sources?${qs.toString()}`);
+	if (!res.ok) throw new Error(`list sources failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function uploadProjectDocument(
+	projectId: string,
+	file: File,
+	opts?: { title?: string; source_uri?: string; ingested_by?: string }
+): Promise<IngestResult> {
+	const form = new FormData();
+	form.append('file', file);
+	if (opts?.title?.trim()) form.append('title', opts.title.trim());
+	if (opts?.source_uri?.trim()) form.append('source_uri', opts.source_uri.trim());
+	if (opts?.ingested_by?.trim()) form.append('ingested_by', opts.ingested_by.trim());
+	const res = await fetch(
+		`${ORCHESTRATOR_BASE}/api/projects/${encodeURIComponent(projectId)}/documents`,
+		{
+			method: 'POST',
+			body: form
+		}
+	);
+	if (!res.ok) throw new Error(`upload failed: ${res.status} ${await readErrorText(res)}`);
+	return res.json();
+}
+
+export async function uploadKnowledgeDocument(
+	file: File,
+	opts?: { collection?: string; title?: string; source_uri?: string; ingested_by?: string }
+): Promise<IngestResult> {
+	const form = new FormData();
+	form.append('file', file);
+	if (opts?.collection?.trim()) form.append('collection', opts.collection.trim());
+	if (opts?.title?.trim()) form.append('title', opts.title.trim());
+	if (opts?.source_uri?.trim()) form.append('source_uri', opts.source_uri.trim());
+	if (opts?.ingested_by?.trim()) form.append('ingested_by', opts.ingested_by.trim());
+	const res = await fetch(`${ORCHESTRATOR_BASE}/api/knowledge/documents`, {
+		method: 'POST',
+		body: form
+	});
+	if (!res.ok) throw new Error(`upload failed: ${res.status} ${await readErrorText(res)}`);
 	return res.json();
 }
 
