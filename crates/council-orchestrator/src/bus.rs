@@ -2,7 +2,10 @@
 //! subscribe side of `EVENTS_CHANNEL`. Envelopes are JSON over the wire.
 
 use anyhow::{Context, Result};
-use council_core::{ControlEnvelope, EventEnvelope, TaskCommandEnvelope, CONTROL_CHANNEL, TASKS_COMMANDS_CHANNEL};
+use council_core::{
+    ControlEnvelope, EventEnvelope, TaskCommandEnvelope, WorkflowCommandEnvelope, CONTROL_CHANNEL,
+    TASKS_COMMANDS_CHANNEL, WORKFLOW_COMMANDS_CHANNEL,
+};
 use futures::StreamExt;
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
@@ -99,31 +102,57 @@ impl Bus {
     pub async fn subscribe_tasks_commands(
         &self,
     ) -> Result<futures::stream::BoxStream<'static, TaskCommandEnvelope>> {
+        self.subscribe_json_channel(
+            TASKS_COMMANDS_CHANNEL,
+            TaskCommandEnvelope::decode,
+            "task command",
+        )
+        .await
+    }
+
+    /// Subscribe to `council:workflows:commands` and yield each workflow command envelope.
+    pub async fn subscribe_workflow_commands(
+        &self,
+    ) -> Result<futures::stream::BoxStream<'static, WorkflowCommandEnvelope>> {
+        self.subscribe_json_channel(
+            WORKFLOW_COMMANDS_CHANNEL,
+            WorkflowCommandEnvelope::decode,
+            "workflow command",
+        )
+        .await
+    }
+
+    async fn subscribe_json_channel<T: Send + 'static>(
+        &self,
+        channel: &'static str,
+        decode: fn(&[u8]) -> std::result::Result<T, serde_json::Error>,
+        label: &'static str,
+    ) -> Result<futures::stream::BoxStream<'static, T>> {
         let client = redis::Client::open(
             std::env::var("COUNCIL_REDIS_URL")
                 .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string()),
         )?;
         let mut pubsub = client.get_async_pubsub().await.context("redis PUBSUB")?;
         pubsub
-            .subscribe(TASKS_COMMANDS_CHANNEL)
+            .subscribe(channel)
             .await
-            .context("redis SUBSCRIBE tasks")?;
-        warn!(channel = TASKS_COMMANDS_CHANNEL, "subscribed to task commands");
+            .with_context(|| format!("redis SUBSCRIBE {channel}"))?;
+        warn!(channel, "subscribed to {label}s");
 
         let stream = pubsub
             .into_on_message()
-            .filter_map(|msg| async move {
+            .filter_map(move |msg| async move {
                 let payload: Vec<u8> = match msg.get_payload() {
                     Ok(p) => p,
                     Err(e) => {
-                        warn!(error = %e, "non-bytes payload on tasks commands channel");
+                        warn!(error = %e, channel, "non-bytes payload on {label} channel");
                         return None;
                     }
                 };
-                match TaskCommandEnvelope::decode(&payload) {
+                match decode(&payload) {
                     Ok(env) => Some(env),
                     Err(e) => {
-                        warn!(error = %e, "failed to decode task command; dropping");
+                        warn!(error = %e, channel, "failed to decode {label}; dropping");
                         None
                     }
                 }

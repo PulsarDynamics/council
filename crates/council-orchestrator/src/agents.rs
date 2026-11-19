@@ -6,6 +6,7 @@
 //! management is just lifecycle — nothing the agent does crosses a
 //! process boundary except via the bus.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -46,17 +47,15 @@ pub enum AgentEvent {
 }
 
 impl ProcessManager {
-    /// Load every `*.toml` under `dir` as an AgentSpec. Does not spawn yet.
+    /// Load every `*.toml` recursively under `dir` as an `AgentSpec`. Does not spawn yet.
     pub fn load(dir: &Path, agent_bin: PathBuf) -> Result<Self> {
+        let mut paths = Vec::new();
+        collect_toml_files(dir, &mut paths)?;
+        paths.sort();
+
         let mut agents = Vec::new();
-        let entries = std::fs::read_dir(dir)
-            .with_context(|| format!("reading agents dir {}", dir.display()))?;
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("toml") {
-                continue;
-            }
+        let mut seen_names = HashSet::new();
+        for path in paths {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let spec: AgentSpec =
@@ -71,6 +70,13 @@ impl ProcessManager {
                         spec.name
                     );
                 }
+            }
+            if !seen_names.insert(spec.name.clone()) {
+                anyhow::bail!(
+                    "duplicate agent name {:?} in {}",
+                    spec.name,
+                    path.display()
+                );
             }
             agents.push(ManagedAgent {
                 spec,
@@ -89,6 +95,11 @@ impl ProcessManager {
     /// How many agents we manage.
     pub fn len(&self) -> usize {
         self.agents.len()
+    }
+
+    /// Returns `true` when zero agent configs were loaded.
+    pub fn is_empty(&self) -> bool {
+        self.agents.is_empty()
     }
 
     /// Iterate the parsed specs (read-only).
@@ -213,10 +224,89 @@ async fn spawn_and_supervise(
     }
 }
 
+fn collect_toml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("reading agents dir {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_toml_files(&path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// Helper used by tests / external callers to generate a unique session id
 /// for a new goal submission. Re-exported so we don't pull in `uuid`
 /// directly from the orchestrator's callers.
 #[allow(dead_code)]
 pub fn new_session_id() -> Uuid {
     Uuid::new_v4()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_toml(name: &str) -> String {
+        format!(
+            r#"
+name = "{name}"
+subscribes = ["stage:{name}"]
+publishes = ["workflow", "broadcast"]
+
+[model]
+provider = "openai"
+name = "gpt-4o"
+temperature = 0.2
+
+[prompt]
+system = "test prompt"
+
+[tools]
+allowed = ["read_file"]
+"#
+        )
+    }
+
+    #[test]
+    fn load_discovers_nested_toml_files_and_sorts_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("planner.toml"), minimal_toml("planner")).unwrap();
+        let nested = dir.path().join("company");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join("market_researcher.toml"),
+            minimal_toml("market_researcher"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("README.md"), "ignored").unwrap();
+
+        let pm = ProcessManager::load(dir.path(), PathBuf::from("council-agent")).unwrap();
+        let names: Vec<_> = pm.specs().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["market_researcher", "planner"]);
+    }
+
+    #[test]
+    fn load_rejects_duplicate_names_and_stem_mismatches() {
+        let dup_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dup_dir.path().join("planner.toml"), minimal_toml("planner")).unwrap();
+        let nested = dup_dir.path().join("company");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("planner.toml"), minimal_toml("planner")).unwrap();
+        assert!(ProcessManager::load(dup_dir.path(), PathBuf::from("council-agent")).is_err());
+
+        let mismatch_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mismatch_dir.path().join("designer.toml"),
+            minimal_toml("Designer"),
+        )
+        .unwrap();
+        assert!(
+            ProcessManager::load(mismatch_dir.path(), PathBuf::from("council-agent")).is_err()
+        );
+    }
 }

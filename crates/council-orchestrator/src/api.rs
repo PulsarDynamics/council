@@ -16,17 +16,21 @@ use axum::{
 };
 use council_core::{
     channels, default_providers_path, ControlEnvelope, ControlEvent, Event, EventEnvelope,
-    ProviderEntry, ProviderKind, ProvidersFile, Session,
+    ProviderEntry, ProviderKind, ProvidersFile, ResumeDecision, Session,
 };
 use council_knowledge::{
     IngestFileRequest, IngestResult, KnowledgeError, KnowledgeService, SearchFilter, SearchHit,
     SourceSummary, SourceType,
 };
-use council_store::{NewProject, PgStore, Project};
+use council_store::{
+    ArtifactRecord, HumanInterruptRecord, NewProject, PgStore, Project, WorkflowCheckpointRecord,
+    WorkflowRunRecord,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::state::AppState;
+use crate::workflow::{StartWorkflowRequest, WorkflowEngine, WorkflowError};
 
 pub async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
@@ -844,6 +848,285 @@ pub async fn upload_knowledge_document(
     ingest_multipart_upload(&state.knowledge, None, None, multipart).await
 }
 
+// ---------------- workflows & HITL ----------------
+
+fn require_workflow_engine(
+    state: &AppState,
+) -> Result<&Arc<WorkflowEngine>, (StatusCode, String)> {
+    state.workflow_engine.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Workflow engine unavailable; set COUNCIL_DATABASE_URL and ensure Postgres is running"
+                .into(),
+        )
+    })
+}
+
+fn workflow_err(e: WorkflowError) -> (StatusCode, String) {
+    match e {
+        WorkflowError::NotFound(_) | WorkflowError::ProjectNotFound(_) => {
+            (StatusCode::NOT_FOUND, e.to_string())
+        }
+        WorkflowError::InvalidInput(_)
+        | WorkflowError::InvalidTransition(_)
+        | WorkflowError::InterruptMismatch { .. } => (StatusCode::BAD_REQUEST, e.to_string()),
+        WorkflowError::NoPendingInterrupt(_) => (StatusCode::CONFLICT, e.to_string()),
+        other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListWorkflowsQuery {
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListWorkflowArtifactsQuery {
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListWorkflowInterruptsQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// Request body for `POST /api/workflows/:id/resume`.
+#[derive(Debug, Deserialize)]
+pub struct ResumeWorkflowRequest {
+    #[serde(default)]
+    pub interrupt_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub decision: ResumeDecision,
+}
+
+async fn handle_create_workflow(
+    engine: &WorkflowEngine,
+    req: StartWorkflowRequest,
+) -> Result<(StatusCode, Json<WorkflowRunRecord>), (StatusCode, String)> {
+    let run = engine.start_run(req).await.map_err(workflow_err)?;
+    Ok((StatusCode::CREATED, Json(run)))
+}
+
+async fn handle_list_workflows(
+    engine: &WorkflowEngine,
+    query: ListWorkflowsQuery,
+) -> Result<Json<Vec<WorkflowRunRecord>>, (StatusCode, String)> {
+    let runs = engine
+        .store()
+        .list_workflow_runs(query.project_id, query.limit.unwrap_or(50))
+        .await
+        .map_err(internal)?;
+    Ok(Json(runs))
+}
+
+async fn handle_get_workflow(
+    engine: &WorkflowEngine,
+    id: Uuid,
+) -> Result<Json<WorkflowRunRecord>, (StatusCode, String)> {
+    let run = engine
+        .store()
+        .get_workflow_run(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("workflow run {id} not found")))?;
+    Ok(Json(run))
+}
+
+async fn handle_list_workflow_checkpoints(
+    engine: &WorkflowEngine,
+    id: Uuid,
+) -> Result<Json<Vec<WorkflowCheckpointRecord>>, (StatusCode, String)> {
+    let _ = handle_get_workflow(engine, id).await?;
+    let checkpoints = engine
+        .store()
+        .list_checkpoints(id)
+        .await
+        .map_err(internal)?;
+    Ok(Json(checkpoints))
+}
+
+async fn handle_list_workflow_artifacts(
+    engine: &WorkflowEngine,
+    id: Uuid,
+    query: ListWorkflowArtifactsQuery,
+) -> Result<Json<Vec<ArtifactRecord>>, (StatusCode, String)> {
+    let _ = handle_get_workflow(engine, id).await?;
+    let artifacts = engine
+        .store()
+        .list_artifacts(id, query.kind.as_deref())
+        .await
+        .map_err(internal)?;
+    Ok(Json(artifacts))
+}
+
+async fn handle_list_workflow_interrupts(
+    engine: &WorkflowEngine,
+    id: Uuid,
+    query: ListWorkflowInterruptsQuery,
+) -> Result<Json<Vec<HumanInterruptRecord>>, (StatusCode, String)> {
+    let _ = handle_get_workflow(engine, id).await?;
+    let interrupts = engine
+        .store()
+        .list_interrupts(id, query.status.as_deref())
+        .await
+        .map_err(internal)?;
+    Ok(Json(interrupts))
+}
+
+async fn handle_resume_workflow(
+    engine: &WorkflowEngine,
+    id: Uuid,
+    req: ResumeWorkflowRequest,
+) -> Result<Json<WorkflowRunRecord>, (StatusCode, String)> {
+    let run = engine
+        .resume_run(id, req.interrupt_id, req.decision)
+        .await
+        .map_err(workflow_err)?;
+    Ok(Json(run))
+}
+
+/// POST /api/workflows — start a durable AI Company workflow run.
+pub async fn create_workflow(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartWorkflowRequest>,
+) -> Result<(StatusCode, Json<WorkflowRunRecord>), (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_create_workflow(engine, req).await
+}
+
+/// GET /api/workflows — list workflow runs in descending creation order.
+pub async fn list_workflows(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListWorkflowsQuery>,
+) -> Result<Json<Vec<WorkflowRunRecord>>, (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_list_workflows(engine, query).await
+}
+
+/// GET /api/workflows/:id — inspect a single workflow run.
+pub async fn get_workflow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowRunRecord>, (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_get_workflow(engine, id).await
+}
+
+/// GET /api/workflows/:id/checkpoints — list ordered checkpoints for a workflow run.
+pub async fn list_workflow_checkpoints(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<WorkflowCheckpointRecord>>, (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_list_workflow_checkpoints(engine, id).await
+}
+
+/// GET /api/workflows/:id/artifacts — list versioned artifacts produced during a workflow run.
+pub async fn list_workflow_artifacts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<ListWorkflowArtifactsQuery>,
+) -> Result<Json<Vec<ArtifactRecord>>, (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_list_workflow_artifacts(engine, id, query).await
+}
+
+/// GET /api/workflows/:id/interrupts — list HITL interrupts recorded for a workflow run.
+pub async fn list_workflow_interrupts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<ListWorkflowInterruptsQuery>,
+) -> Result<Json<Vec<HumanInterruptRecord>>, (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_list_workflow_interrupts(engine, id, query).await
+}
+
+/// POST /api/workflows/:id/resume — submit a human decision to resume a waiting workflow run.
+pub async fn resume_workflow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ResumeWorkflowRequest>,
+) -> Result<Json<WorkflowRunRecord>, (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_resume_workflow(engine, id, req).await
+}
+
+/// Build an Axum router exposing the workflow HTTP endpoints backed directly by `engine`.
+/// Useful for isolated integration testing without standing up Redis.
+pub fn workflow_router(engine: Arc<WorkflowEngine>) -> axum::Router {
+    use axum::{
+        routing::{get, post},
+        Router,
+    };
+
+    Router::new()
+        .route(
+            "/api/workflows",
+            get(
+                |State(e): State<Arc<WorkflowEngine>>, Query(q): Query<ListWorkflowsQuery>| async move {
+                    handle_list_workflows(&e, q).await
+                },
+            )
+            .post(
+                |State(e): State<Arc<WorkflowEngine>>, Json(r): Json<StartWorkflowRequest>| async move {
+                    handle_create_workflow(&e, r).await
+                },
+            ),
+        )
+        .route(
+            "/api/workflows/:id",
+            get(
+                |State(e): State<Arc<WorkflowEngine>>, Path(id): Path<Uuid>| async move {
+                    handle_get_workflow(&e, id).await
+                },
+            ),
+        )
+        .route(
+            "/api/workflows/:id/checkpoints",
+            get(
+                |State(e): State<Arc<WorkflowEngine>>, Path(id): Path<Uuid>| async move {
+                    handle_list_workflow_checkpoints(&e, id).await
+                },
+            ),
+        )
+        .route(
+            "/api/workflows/:id/artifacts",
+            get(
+                |State(e): State<Arc<WorkflowEngine>>,
+                 Path(id): Path<Uuid>,
+                 Query(q): Query<ListWorkflowArtifactsQuery>| async move {
+                    handle_list_workflow_artifacts(&e, id, q).await
+                },
+            ),
+        )
+        .route(
+            "/api/workflows/:id/interrupts",
+            get(
+                |State(e): State<Arc<WorkflowEngine>>,
+                 Path(id): Path<Uuid>,
+                 Query(q): Query<ListWorkflowInterruptsQuery>| async move {
+                    handle_list_workflow_interrupts(&e, id, q).await
+                },
+            ),
+        )
+        .route(
+            "/api/workflows/:id/resume",
+            post(
+                |State(e): State<Arc<WorkflowEngine>>,
+                 Path(id): Path<Uuid>,
+                 Json(r): Json<ResumeWorkflowRequest>| async move {
+                    handle_resume_workflow(&e, id, r).await
+                },
+            ),
+        )
+        .with_state(engine)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,5 +1285,39 @@ mod tests {
             .unwrap();
         let pdf_resp = app.oneshot(pdf_req).await.unwrap();
         assert_eq!(pdf_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn resume_workflow_request_deserializes_with_and_without_interrupt_id() {
+        let without_id: ResumeWorkflowRequest = serde_json::from_value(serde_json::json!({
+            "kind": "prd_review",
+            "approved": true
+        }))
+        .unwrap();
+        assert!(without_id.interrupt_id.is_none());
+        assert_eq!(
+            without_id.decision,
+            ResumeDecision::PrdReview {
+                approved: true,
+                feedback: None,
+            }
+        );
+
+        let iid = Uuid::new_v4();
+        let with_id: ResumeWorkflowRequest = serde_json::from_value(serde_json::json!({
+            "interrupt_id": iid,
+            "kind": "qa_escalation",
+            "action": "retry",
+            "guidance": "Check edge case"
+        }))
+        .unwrap();
+        assert_eq!(with_id.interrupt_id, Some(iid));
+        assert_eq!(
+            with_id.decision,
+            ResumeDecision::QaEscalation {
+                action: council_core::QaEscalationAction::Retry,
+                guidance: Some("Check edge case".into()),
+            }
+        );
     }
 }

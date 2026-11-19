@@ -20,11 +20,12 @@ use futures::StreamExt;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-mod agents;
-mod api;
+pub mod agents;
+pub mod api;
 pub mod board;
 pub mod bus;
 pub mod state;
+pub mod workflow;
 mod ws;
 
 use agents::{AgentEvent, ProcessManager};
@@ -87,6 +88,17 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
     spawn_event_forwarder(bus.clone(), state.events_tx.clone());
     spawn_event_persister(bus.clone(), state.clone());
     spawn_board_handler(state.clone());
+    if let Some(engine) = &state.workflow_engine {
+        match engine.recover_on_startup().await {
+            Ok(report) => info!(
+                waiting_human = report.waiting_human_runs.len(),
+                redispatched = report.redispatched_runs.len(),
+                "workflow startup recovery complete"
+            ),
+            Err(e) => warn!(error = %e, "workflow startup recovery failed"),
+        }
+        spawn_workflow_handler(state.clone());
+    }
 
     // HTTP + WS router.
     const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -105,6 +117,24 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
         )
         .route("/api/knowledge/search", post(api::search_knowledge))
         .route("/api/knowledge/sources", get(api::list_knowledge_sources))
+        .route(
+            "/api/workflows",
+            get(api::list_workflows).post(api::create_workflow),
+        )
+        .route("/api/workflows/:id", get(api::get_workflow))
+        .route(
+            "/api/workflows/:id/checkpoints",
+            get(api::list_workflow_checkpoints),
+        )
+        .route(
+            "/api/workflows/:id/artifacts",
+            get(api::list_workflow_artifacts),
+        )
+        .route(
+            "/api/workflows/:id/interrupts",
+            get(api::list_workflow_interrupts),
+        )
+        .route("/api/workflows/:id/resume", post(api::resume_workflow))
         .route("/api/sessions", get(api::list_sessions).post(api::submit_goal))
         .route("/api/sessions/:id/events", get(api::get_session_events))
         .route("/api/sessions/:id/tasks", get(api::get_session_tasks))
@@ -211,6 +241,14 @@ fn spawn_board_handler(state: Arc<AppState>) {
     tokio::spawn(async move {
         if let Err(e) = board::run(state).await {
             warn!(error = %e, "task board handler exited");
+        }
+    });
+}
+
+fn spawn_workflow_handler(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        if let Err(e) = workflow::run_command_listener(state).await {
+            warn!(error = %e, "workflow command handler exited");
         }
     });
 }

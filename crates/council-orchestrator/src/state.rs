@@ -8,6 +8,7 @@ use council_store::PgStore;
 use tokio::sync::broadcast;
 
 use crate::bus::Bus;
+use crate::workflow::WorkflowEngine;
 
 /// Capacity of the in-process broadcast channel that fans Redis events
 /// out to WebSocket clients. Tune up if you expect bursts.
@@ -20,6 +21,7 @@ pub struct AppState {
     pub agents: Vec<AgentSpec>,
     pub pg_store: Option<PgStore>,
     pub knowledge: Arc<KnowledgeService>,
+    pub workflow_engine: Option<Arc<WorkflowEngine>>,
     /// Sender for the in-process event broadcast. Every Redis event the
     /// orchestrator receives is also pushed here so WS clients can read it.
     pub events_tx: broadcast::Sender<council_core::EventEnvelope>,
@@ -46,6 +48,9 @@ impl AppState {
         pg_store: Option<PgStore>,
         knowledge: Arc<KnowledgeService>,
     ) -> Arc<Self> {
+        let workflow_engine = pg_store
+            .clone()
+            .map(|pg| Arc::new(WorkflowEngine::new(pg, Arc::new(bus.clone()))));
         let (events_tx, _rx) = broadcast::channel(WS_BROADCAST_CAPACITY);
         Arc::new(Self {
             bus,
@@ -53,6 +58,7 @@ impl AppState {
             agents,
             pg_store,
             knowledge,
+            workflow_engine,
             events_tx,
         })
     }
