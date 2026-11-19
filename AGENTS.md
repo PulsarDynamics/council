@@ -55,8 +55,10 @@ council/
 ├── Cargo.toml                      # workspace root
 ├── crates/
 │   ├── council-core/               # shared types: Event, Tool, AgentSpec, wire schema
+│   ├── council-store/              # PostgreSQL persistence + migrations (`sqlx`)
+│   ├── council-knowledge/          # Qdrant hybrid (dense + sparse RRF) + citations
 │   ├── council-orchestrator/       # `serve` subcommand — Axum + WS + agent process manager
-│   └── council-agent/              # `agent` subcommand — LLM client + 26 tools + TOML loader
+│   └── council-agent/              # `agent` subcommand — LLM client + 30 tools + TOML loader
 ├── agents/                         # starter agent TOML configs
 │   ├── planner.toml
 │   ├── designer.toml
@@ -71,7 +73,7 @@ council/
 │   └── DEV.md                      # dev workflow, debugging, troubleshooting
 ├── scripts/
 │   └── dev.sh                      # one-shot dev environment bootstrap
-├── docker-compose.yml              # redis (only)
+├── docker-compose.yml              # redis + postgres + qdrant
 ├── .env.example
 ├── README.md
 ├── NOTES.md                        # project context dump for cold starts
