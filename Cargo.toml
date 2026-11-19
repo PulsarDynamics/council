@@ -45,7 +45,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 sha2 = "0.10"
 
 # HTTP / WS (orchestrator)
-axum = { version = "0.7", features = ["ws"] }
+axum = { version = "0.7", features = ["ws", "multipart"] }
 tower = "0.5"
 tower-http = { version = "0.5", features = ["trace", "cors"] }
 

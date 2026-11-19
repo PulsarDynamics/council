@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Multipart, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -18,7 +18,10 @@ use council_core::{
     channels, default_providers_path, ControlEnvelope, ControlEvent, Event, EventEnvelope,
     ProviderEntry, ProviderKind, ProvidersFile, Session,
 };
-use council_knowledge::{KnowledgeError, SearchFilter, SearchHit, SourceSummary, SourceType};
+use council_knowledge::{
+    IngestFileRequest, IngestResult, KnowledgeError, KnowledgeService, SearchFilter, SearchHit,
+    SourceSummary, SourceType,
+};
 use council_store::{NewProject, PgStore, Project};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -692,6 +695,155 @@ pub async fn list_knowledge_sources(
     Ok(Json(sources))
 }
 
+struct ParsedUpload {
+    filename: String,
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+    title: Option<String>,
+    source_uri: Option<String>,
+    ingested_by: String,
+    collection: Option<String>,
+}
+
+async fn read_upload_multipart(mut multipart: Multipart) -> Result<ParsedUpload, (StatusCode, String)> {
+    let mut filename: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut bytes: Option<Vec<u8>> = None;
+    let mut title: Option<String> = None;
+    let mut source_uri: Option<String> = None;
+    let mut ingested_by: Option<String> = None;
+    let mut collection: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid multipart payload: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" => {
+                filename = field
+                    .file_name()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some("upload.bin".to_string()));
+                content_type = field.content_type().map(str::to_string);
+                let data = field.bytes().await.map_err(|e| {
+                    (StatusCode::BAD_REQUEST, format!("reading multipart file: {e}"))
+                })?;
+                bytes = Some(data.to_vec());
+            }
+            "title" => {
+                title = non_empty_text(field).await?;
+            }
+            "source_uri" => {
+                source_uri = non_empty_text(field).await?;
+            }
+            "ingested_by" => {
+                ingested_by = non_empty_text(field).await?;
+            }
+            "collection" => {
+                collection = non_empty_text(field).await?;
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = bytes.ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "multipart field 'file' is required".into(),
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "uploaded file must not be empty".into()));
+    }
+
+    Ok(ParsedUpload {
+        filename: filename.unwrap_or_else(|| "upload.bin".to_string()),
+        content_type,
+        bytes,
+        title,
+        source_uri,
+        ingested_by: ingested_by.unwrap_or_else(|| "user".to_string()),
+        collection,
+    })
+}
+
+async fn non_empty_text(field: axum::extract::multipart::Field<'_>) -> Result<Option<String>, (StatusCode, String)> {
+    let text = field
+        .text()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("reading multipart text field: {e}")))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
+pub(crate) async fn ingest_multipart_upload(
+    knowledge: &KnowledgeService,
+    forced_collection: Option<String>,
+    project_id: Option<Uuid>,
+    multipart: Multipart,
+) -> Result<(StatusCode, Json<IngestResult>), (StatusCode, String)> {
+    let upload = read_upload_multipart(multipart).await?;
+    let collection = forced_collection
+        .or(upload.collection)
+        .unwrap_or_else(|| "company_kb".to_string());
+
+    let res = knowledge
+        .ingest_file(IngestFileRequest {
+            collection,
+            project_id,
+            session_id: None,
+            filename: upload.filename,
+            content_type: upload.content_type,
+            title: upload.title,
+            source_uri: upload.source_uri,
+            bytes: upload.bytes,
+            metadata: serde_json::json!({}),
+            ingested_by: upload.ingested_by,
+        })
+        .await
+        .map_err(knowledge_err)?;
+
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+/// POST /api/projects/:id/documents — upload a document into the project's Qdrant collection.
+pub async fn upload_project_document(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    multipart: Multipart,
+) -> Result<(StatusCode, Json<IngestResult>), (StatusCode, String)> {
+    let pg = require_pg_store(&state)?;
+    let project = pg
+        .get_project(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project {id} not found")))?;
+
+    ingest_multipart_upload(
+        &state.knowledge,
+        Some(project.qdrant_collection),
+        Some(project.id),
+        multipart,
+    )
+    .await
+}
+
+/// POST /api/knowledge/documents — upload a document into `collection` (default `company_kb`).
+pub async fn upload_knowledge_document(
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> Result<(StatusCode, Json<IngestResult>), (StatusCode, String)> {
+    ingest_multipart_upload(&state.knowledge, None, None, multipart).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,5 +888,119 @@ mod tests {
             Some(SourceType::Markdown)
         );
         assert!(parse_source_type_opt(Some("spreadsheet")).is_err());
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_route_ingests_markdown_and_rejects_pdf_without_sidecar() {
+        use axum::{body::Body, http::Request, routing::post, Router};
+        use council_knowledge::{LocalHashEmbedder, QdrantBackend};
+        use tower::ServiceExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let qdrant = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/collections/upload_test_col"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&qdrant)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/collections/upload_test_col"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": true })),
+            )
+            .mount(&qdrant)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/collections/upload_test_col/index"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": true })),
+            )
+            .mount(&qdrant)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/collections/upload_test_col/points/delete"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": {} })),
+            )
+            .mount(&qdrant)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/collections/upload_test_col/points"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": {} })),
+            )
+            .expect(1)
+            .mount(&qdrant)
+            .await;
+
+        let knowledge = Arc::new(KnowledgeService::new(
+            Arc::new(QdrantBackend::new(qdrant.uri(), None)),
+            Arc::new(LocalHashEmbedder::default()),
+            None,
+        ));
+        let app = Router::new()
+            .route(
+                "/api/knowledge/documents",
+                post(
+                    |State(k): State<Arc<KnowledgeService>>, mp: Multipart| async move {
+                        ingest_multipart_upload(&k, None, None, mp).await
+                    },
+                ),
+            )
+            .with_state(knowledge);
+
+        let boundary = "----councilboundary123";
+        let md_body = format!(
+            "--{b}\r\n\
+             Content-Disposition: form-data; name=\"collection\"\r\n\r\n\
+             upload_test_col\r\n\
+             --{b}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"notes.md\"\r\n\
+             Content-Type: text/markdown\r\n\r\n\
+             # Notes\nHybrid search works.\r\n\
+             --{b}--\r\n",
+            b = boundary
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/knowledge/documents")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(md_body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let res: IngestResult = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(res.collection, "upload_test_col");
+        assert!(res.chunk_count >= 1);
+
+        let pdf_body = format!(
+            "--{b}\r\n\
+             Content-Disposition: form-data; name=\"collection\"\r\n\r\n\
+             upload_test_col\r\n\
+             --{b}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"deck.pdf\"\r\n\
+             Content-Type: application/pdf\r\n\r\n\
+             %PDF-1.4\r\n\
+             --{b}--\r\n",
+            b = boundary
+        );
+        let pdf_req = Request::builder()
+            .method("POST")
+            .uri("/api/knowledge/documents")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(pdf_body))
+            .unwrap();
+        let pdf_resp = app.oneshot(pdf_req).await.unwrap();
+        assert_eq!(pdf_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

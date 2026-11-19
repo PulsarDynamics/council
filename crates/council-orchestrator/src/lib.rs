@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, post},
     Router,
 };
@@ -88,11 +89,20 @@ pub async fn serve(bind: SocketAddr) -> Result<()> {
     spawn_board_handler(state.clone());
 
     // HTTP + WS router.
+    const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
     let app = Router::new()
         .route("/health", get(api::health))
         .route("/version", get(api::version))
         .route("/api/agents", get(api::list_agents))
         .route("/api/projects", get(api::list_projects).post(api::create_project))
+        .route(
+            "/api/projects/:id/documents",
+            post(api::upload_project_document).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/knowledge/documents",
+            post(api::upload_knowledge_document).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
         .route("/api/knowledge/search", post(api::search_knowledge))
         .route("/api/knowledge/sources", get(api::list_knowledge_sources))
         .route("/api/sessions", get(api::list_sessions).post(api::submit_goal))
