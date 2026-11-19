@@ -11,7 +11,7 @@ use council_knowledge::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-fn resolve_collection(args: &Value, ctx: &ToolContext) -> String {
+pub(crate) fn resolve_collection(args: &Value, ctx: &ToolContext) -> String {
     if let Some(col) = args
         .get("collection")
         .and_then(|v| v.as_str())

@@ -935,7 +935,7 @@ pub fn builtin_tools(
     use crate::tools_kb::{KbGetDocumentTool, KbIngestTool, KbListSourcesTool, KbSearchTool};
     use crate::tools_web::{
         open_memory, MemoryDeleteTool, MemoryGetTool, MemoryListTool, MemorySearchTool,
-        MemorySetTool, WebSearchTool,
+        MemorySetTool, WebScrapeTool, WebSearchTool,
     };
 
     let memory = open_memory().expect("open memory store");
@@ -953,6 +953,7 @@ pub fn builtin_tools(
         Arc::new(AskUserTool { publisher: publisher.clone() }),
         Arc::new(SearchCodeTool),
         Arc::new(WebSearchTool::new()),
+        Arc::new(WebScrapeTool::new(knowledge.clone())),
         Arc::new(MemorySetTool(memory.clone())),
         Arc::new(MemoryGetTool(memory.clone())),
         Arc::new(MemoryDeleteTool(memory.clone())),
