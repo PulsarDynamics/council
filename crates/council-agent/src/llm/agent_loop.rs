@@ -145,11 +145,19 @@ impl AgentLoop {
             })
             .collect();
 
+        let (project_id, run_id) = match &trigger.kind {
+            EventKind::WorkflowStageAssigned {
+                run_id,
+                project_id,
+                ..
+            } => (Some(*project_id), Some(*run_id)),
+            _ => (None, None),
+        };
         let tool_ctx = ToolContext {
             session_id: trigger.session_id,
             agent_name: self.spec.name.clone(),
-            project_id: None,
-            run_id: None,
+            project_id,
+            run_id,
         };
 
         for iteration in 0..MAX_ITERATIONS {
@@ -531,6 +539,37 @@ fn render_trigger(e: &Event, template: Option<&str>) -> String {
         EventKind::TaskCompleted { task } => format_task_trigger("task_completed", task),
         EventKind::TaskFailed { task } => format_task_trigger("task_failed", task),
         EventKind::TaskCancelled { task } => format_task_trigger("task_cancelled", task),
+        EventKind::WorkflowStageAssigned {
+            run_id,
+            project_id,
+            stage,
+            input,
+        } => {
+            let pretty = serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
+            format!(
+                "[workflow_stage_assigned] stage={} run_id={} project_id={}\ninput:\n{}",
+                stage.as_str(),
+                run_id,
+                project_id,
+                pretty
+            )
+        }
+        EventKind::InterruptResolved {
+            interrupt_id,
+            run_id,
+            kind,
+            decision,
+        } => {
+            let pretty =
+                serde_json::to_string_pretty(decision).unwrap_or_else(|_| decision.to_string());
+            format!(
+                "[interrupt_resolved] kind={} interrupt_id={} run_id={}\ndecision:\n{}",
+                kind.as_str(),
+                interrupt_id,
+                run_id,
+                pretty
+            )
+        }
         other => format!("(Incoming event: {:?})", std::mem::discriminant(other)),
     };
     if let Some(tpl) = template.filter(|t| !t.trim().is_empty()) {

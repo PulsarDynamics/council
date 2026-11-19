@@ -26,6 +26,7 @@ mod tools;
 mod tools_git;
 mod tools_kb;
 mod tools_web;
+mod tools_workflow;
 
 use bus::AgentBus;
 use control::{handle_control, spawn_providers_watcher, ControlContext, ProvidersState};
@@ -85,8 +86,10 @@ pub async fn run(config_path: &Path) -> Result<()> {
         },
         None => None,
     };
-    let knowledge = Arc::new(council_knowledge::KnowledgeService::from_env(pg_store));
-    let all_tools = builtin_tools(publisher.clone(), board_store, knowledge);
+    let knowledge = Arc::new(council_knowledge::KnowledgeService::from_env(
+        pg_store.clone(),
+    ));
+    let all_tools = builtin_tools(publisher.clone(), board_store, knowledge, pg_store);
     let tools = filter_tools(all_tools, &spec.tools.allowed);
 
     let registry = ProviderRegistry::new();
@@ -353,6 +356,21 @@ impl Publisher for RedisPublisher {
         let mut conn = self.client.get_multiplexed_async_connection().await?;
         let bytes = env.encode()?;
         let _: i64 = redis::AsyncCommands::publish(&mut conn, council_core::EVENTS_CHANNEL, bytes).await?;
+        Ok(())
+    }
+
+    async fn publish_workflow_command(
+        &self,
+        env: &council_core::WorkflowCommandEnvelope,
+    ) -> Result<()> {
+        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let bytes = env.encode()?;
+        let _: i64 = redis::AsyncCommands::publish(
+            &mut conn,
+            council_core::WORKFLOW_COMMANDS_CHANNEL,
+            bytes,
+        )
+        .await?;
         Ok(())
     }
 }

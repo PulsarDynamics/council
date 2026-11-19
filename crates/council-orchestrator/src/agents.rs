@@ -309,4 +309,24 @@ allowed = ["read_file"]
             ProcessManager::load(mismatch_dir.path(), PathBuf::from("council-agent")).is_err()
         );
     }
+
+    #[test]
+    fn load_parses_checked_in_repo_agents_directory() {
+        let agents_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let pm = ProcessManager::load(&agents_dir, PathBuf::from("council-agent")).unwrap();
+        let names: Vec<_> = pm.specs().map(|s| s.name.as_str()).collect();
+        for expected in [
+            "designer",
+            "implementer",
+            "market_researcher",
+            "planner",
+            "prd_planner",
+            "qa_runner",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "expected agent {expected:?} in {names:?}"
+            );
+        }
+    }
 }

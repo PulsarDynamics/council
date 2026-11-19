@@ -11,7 +11,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use council_core::{
     BoardStore, EventEnvelope, EventKind, TaskCommand, TaskCommandEnvelope, TaskPatch, TaskStatus,
-    Tool, ToolContext, ToolOutput, TASKS_COMMANDS_CHANNEL,
+    Tool, ToolContext, ToolOutput, WorkflowCommand, WorkflowCommandEnvelope,
+    TASKS_COMMANDS_CHANNEL,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -24,6 +25,11 @@ use uuid::Uuid;
 #[async_trait]
 pub trait Publisher: Send + Sync {
     async fn publish(&self, env: &EventEnvelope) -> Result<()>;
+
+    /// Publish a durable workflow command on `council:workflows:commands`.
+    async fn publish_workflow_command(&self, _env: &WorkflowCommandEnvelope) -> Result<()> {
+        Ok(())
+    }
 }
 
 // ---------------- read_file ----------------
@@ -373,9 +379,9 @@ impl Tool for AskUserTool {
         "ask_user"
     }
     fn description(&self) -> &str {
-        "Pause and ask the user a question. Publishes an event; the response \
-         flow is wired in a later cycle. For the scaffold this returns a \
-         stub answer so the LLM loop doesn't block."
+        "Ask the human operator a clarification question. Inside a workflow run this \
+         creates a durable HITL interrupt and pauses the run until resumed; in standalone \
+         sessions it broadcasts the question without blocking."
     }
     fn schema(&self) -> Value {
         json!({
@@ -390,8 +396,10 @@ impl Tool for AskUserTool {
         let q = args
             .get("question")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("(no question)");
-        // Publish so the UI can show it, but don't block waiting for input.
+
         let env = EventEnvelope::new(
             "broadcast",
             council_core::Event::new(
@@ -402,10 +410,32 @@ impl Tool for AskUserTool {
             ),
         );
         let _ = self.publisher.publish(&env).await;
+
+        if let Some(run_id) = ctx.run_id {
+            let cmd = WorkflowCommandEnvelope {
+                command: WorkflowCommand::RequestAskUser {
+                    run_id,
+                    session_id: ctx.session_id,
+                    agent: ctx.agent_name.clone(),
+                    question: q.to_string(),
+                },
+            };
+            self.publisher
+                .publish_workflow_command(&cmd)
+                .await
+                .map_err(|e| format!("ask_user: {e}"))?;
+            return Ok(json!({
+                "waiting_for_human": true,
+                "run_id": run_id,
+                "question": q,
+                "hint": "Workflow paused pending operator resume.",
+            }));
+        }
+
         Ok(json!({
-            "scaffold_stub": true,
-            "hint": "real ask_user flow lands in a later cycle",
+            "waiting_for_human": false,
             "question": q,
+            "hint": "Non-workflow session; question posted to broadcast.",
         }))
     }
 }
@@ -930,6 +960,7 @@ pub fn builtin_tools(
     publisher: Arc<dyn Publisher>,
     store: BoardStore,
     knowledge: Arc<council_knowledge::KnowledgeService>,
+    pg_store: Option<council_store::PgStore>,
 ) -> Vec<Arc<dyn Tool>> {
     use crate::tools_git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
     use crate::tools_kb::{KbGetDocumentTool, KbIngestTool, KbListSourcesTool, KbSearchTool};
@@ -937,6 +968,7 @@ pub fn builtin_tools(
         open_memory, MemoryDeleteTool, MemoryGetTool, MemoryListTool, MemorySearchTool,
         MemorySetTool, WebScrapeTool, WebSearchTool,
     };
+    use crate::tools_workflow::{ArtifactReadTool, ArtifactWriteTool, CompleteStageTool};
 
     let memory = open_memory().expect("open memory store");
 
@@ -969,14 +1001,22 @@ pub fn builtin_tools(
         Arc::new(UpdateTaskTool { publisher: publisher.clone() }),
         Arc::new(CompleteTaskTool { publisher: publisher.clone() }),
         Arc::new(FailTaskTool { publisher: publisher.clone() }),
-        Arc::new(CancelTaskTool { publisher }),
+        Arc::new(CancelTaskTool { publisher: publisher.clone() }),
         Arc::new(ListTasksTool { store: store.clone() }),
         Arc::new(GetTaskTool { store }),
         // shared vector knowledge base
         Arc::new(KbIngestTool { service: knowledge.clone() }),
         Arc::new(KbSearchTool { service: knowledge.clone() }),
         Arc::new(KbGetDocumentTool { service: knowledge.clone() }),
-        Arc::new(KbListSourcesTool { service: knowledge }),
+        Arc::new(KbListSourcesTool { service: knowledge.clone() }),
+        // durable workflow & artifact tools
+        Arc::new(ArtifactWriteTool {
+            pg_store: pg_store.clone(),
+            knowledge,
+            publisher: publisher.clone(),
+        }),
+        Arc::new(ArtifactReadTool { pg_store }),
+        Arc::new(CompleteStageTool { publisher }),
     ]
 }
 

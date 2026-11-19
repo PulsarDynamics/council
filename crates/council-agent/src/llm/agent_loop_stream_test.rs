@@ -628,3 +628,121 @@ async fn agent_loop_run_once_with_provider_uses_swapped_provider_and_model() {
         .expect("LlmCall event");
     assert_eq!(llm_model, "swapped-model-v2");
 }
+
+#[tokio::test]
+async fn workflow_stage_assigned_populates_tool_context_project_and_run_id() {
+    use council_core::{Tool, ToolContext, ToolOutput, WorkflowStage};
+
+    type CapturedIds = Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)>;
+
+    struct CaptureCtxTool {
+        captured: Arc<Mutex<CapturedIds>>,
+    }
+
+    #[async_trait]
+    impl Tool for CaptureCtxTool {
+        fn name(&self) -> &str {
+            "capture_ctx"
+        }
+        fn description(&self) -> &str {
+            "Capture ToolContext project_id and run_id."
+        }
+        fn schema(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        async fn execute(&self, _args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+            *self.captured.lock().unwrap() = Some((ctx.project_id, ctx.run_id));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let _env = acquire_env_lock().await;
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+
+    let server = MockServer::start().await;
+    let tool_call_body = {
+        let chunk = json!({
+            "id": "chatcmpl-ctx",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_ctx",
+                        "type": "function",
+                        "function": { "name": "capture_ctx", "arguments": "{}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    };
+
+    // First LLM request triggers `capture_ctx`; second concludes the turn.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(tool_call_body),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sample_two_delta_stream()),
+        )
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+
+    let captured = Arc::new(Mutex::new(None));
+    let mut spec = planner_spec();
+    spec.name = "market_researcher".into();
+    spec.subscribes = vec!["stage:market_research".into()];
+    spec.publishes = vec!["workflow".into()];
+    spec.tools.allowed.insert("capture_ctx".into());
+
+    let loop_ = AgentLoop::from_spec(
+        spec,
+        registry,
+        vec![Arc::new(CaptureCtxTool {
+            captured: captured.clone(),
+        })],
+    )
+    .unwrap();
+
+    let project_id = uuid::Uuid::new_v4();
+    let run_id = uuid::Uuid::new_v4();
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::WorkflowStageAssigned {
+            run_id,
+            project_id,
+            stage: WorkflowStage::MarketResearch,
+            input: json!({ "idea": "AI audit explorer" }),
+        },
+    );
+    let bus = RecordingBus::new();
+    loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await
+        .expect("workflow stage loop ok");
+
+    assert_eq!(*captured.lock().unwrap(), Some((Some(project_id), Some(run_id))));
+}
