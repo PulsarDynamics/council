@@ -113,7 +113,7 @@ Serialized with `#[serde(tag = "type", rename_all = "snake_case")]`.
 | `task_failed` | `task: Task` | Added in v2 |
 | `task_cancelled` | `task: Task` | Added in v2 |
 | `workflow_started` | `run_id: Uuid`, `project_id: Uuid`, `template: string`, `idea: string` | Added in v3 |
-| `workflow_stage_assigned` | `run_id: Uuid`, `project_id: Uuid`, `stage: WorkflowStage`, `input: any` | Added in v3; populates `ToolContext.{project_id, run_id}` |
+| `workflow_stage_assigned` | `run_id: Uuid`, `project_id: Uuid`, `stage: WorkflowStage`, `input: any` | Added in v3; populates `ToolContext.{project_id, run_id, workspace_root}` |
 | `workflow_stage_changed` | `run_id: Uuid`, `from_stage: WorkflowStage`, `to_stage: WorkflowStage`, `retry_count: u32` | Added in v3 |
 | `workflow_completed` | `run_id: Uuid`, `summary: string` | Added in v3 |
 | `workflow_failed` | `run_id: Uuid`, `stage: WorkflowStage`, `error: string` | Added in v3 |
@@ -203,3 +203,13 @@ Request body accepts optional `"interrupt_id": "uuid-v4"` alongside the flattene
   ```json
   { "kind": "ask_user", "answer": "Target mid-market B2B SaaS" }
   ```
+
+### Engineering Subgraph `workflow_stage_assigned.input` Fields
+
+When executing Phase 4 engineering stages (`architect`, `backend_dev`, `frontend_dev`, `integrator`, `qa_runner`) on a Git-backed project, `input` carries isolated worktree coordinates consumed by `AgentLoop` and prompts:
+
+- `workspace_root`: canonical worktree path injected into `ToolContext.workspace_root` (jails file, directory, search, `run_command`, and `git_*` tools)
+- `integration_branch` & `integration_worktree`: run integration branch (`council/<short8>`) and checkout path
+- `backend_branch` / `frontend_branch` / `branch`: worker branch (`council/<short8>-be`, `council/<short8>-fe`) when active
+- `backend_summary` / `frontend_summary`: summaries passed into `integrator` after parallel fan-in
+- `bugfix_target`: `"both" | "backend_only" | "frontend_only"`

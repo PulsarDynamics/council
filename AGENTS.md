@@ -58,12 +58,12 @@ council/
 │   ├── council-store/              # PostgreSQL persistence + migrations (`sqlx`)
 │   ├── council-knowledge/          # Qdrant hybrid (dense + sparse RRF) + citations
 │   ├── council-orchestrator/       # `serve` subcommand — Axum + WS + agent process manager
-│   └── council-agent/              # `agent` subcommand — LLM client + 34 tools + TOML loader
+│   └── council-agent/              # `agent` subcommand — LLM client + 35 tools + TOML loader
 ├── agents/                         # starter & AI-company agent TOML configs
 │   ├── planner.toml
 │   ├── designer.toml
 │   ├── implementer.toml
-│   └── company/                    # market_researcher, prd_planner, qa_runner
+│   └── company/                    # market_researcher, prd_planner, architect, backend_dev, frontend_dev, integrator, qa_runner
 ├── examples/agents/                # bonus: researcher, code-reviewer, devops
 ├── services/
 │   └── ingest/                     # optional Docling + ColBERT multimodal sidecar
