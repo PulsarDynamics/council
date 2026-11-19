@@ -277,6 +277,57 @@
 					tag: 'bg-zinc-700/40',
 					tagText: 'text-zinc-300'
 				};
+			case 'workflow_started':
+			case 'workflow_stage_assigned':
+			case 'workflow_stage_changed':
+				return {
+					border: 'border-l-cyan-400',
+					bg: 'bg-cyan-950/20',
+					tag: 'bg-cyan-500/15',
+					tagText: 'text-cyan-200'
+				};
+			case 'workflow_completed':
+				return {
+					border: 'border-l-emerald-500',
+					bg: 'bg-emerald-950/30',
+					tag: 'bg-emerald-500/15',
+					tagText: 'text-emerald-200'
+				};
+			case 'workflow_failed':
+				return {
+					border: 'border-l-rose-500',
+					bg: 'bg-rose-950/30',
+					tag: 'bg-rose-500/15',
+					tagText: 'text-rose-200'
+				};
+			case 'interrupt_requested':
+				return {
+					border: 'border-l-amber-400',
+					bg: 'bg-amber-950/25',
+					tag: 'bg-amber-500/15',
+					tagText: 'text-amber-200'
+				};
+			case 'interrupt_resolved':
+				return {
+					border: 'border-l-emerald-400',
+					bg: 'bg-emerald-950/20',
+					tag: 'bg-emerald-500/15',
+					tagText: 'text-emerald-200'
+				};
+			case 'artifact_created':
+				return {
+					border: 'border-l-violet-400',
+					bg: 'bg-violet-950/20',
+					tag: 'bg-violet-500/15',
+					tagText: 'text-violet-200'
+				};
+			case 'knowledge_indexed':
+				return {
+					border: 'border-l-teal-400',
+					bg: 'bg-teal-950/20',
+					tag: 'bg-teal-500/15',
+					tagText: 'text-teal-200'
+				};
 		}
 	}
 
@@ -307,6 +358,24 @@
 				return `${k.model} — ${k.prompt_tokens} in / ${k.completion_tokens} out · ${k.duration_ms}ms`;
 			case 'agent_status':
 				return `${k.agent} → ${k.status}`;
+			case 'workflow_started':
+				return `Template \`${k.template}\` — ${k.idea}`;
+			case 'workflow_stage_assigned':
+				return `Stage \`${k.stage}\` assigned for run \`${k.run_id}\``;
+			case 'workflow_stage_changed':
+				return `\`${k.from_stage}\` → \`${k.to_stage}\` (retry ${k.retry_count})`;
+			case 'workflow_completed':
+				return k.summary;
+			case 'workflow_failed':
+				return `\`${k.stage}\` failed: ${k.error}`;
+			case 'interrupt_requested':
+				return `Waiting for human \`${k.kind}\` decision (interrupt \`${k.interrupt_id}\`)`;
+			case 'interrupt_resolved':
+				return `Resolved human \`${k.kind}\` interrupt \`${k.interrupt_id}\``;
+			case 'artifact_created':
+				return `Created \`${k.kind}\` v${k.version}: **${k.title}** by \`${k.created_by}\``;
+			case 'knowledge_indexed':
+				return `Indexed ${k.chunk_count} chunks from \`${k.source_uri}\` into \`${k.collection}\``;
 			default:
 				return '';
 		}
@@ -321,6 +390,9 @@
 				: JSON.stringify(k.result, null, 2);
 		}
 		if (k.type === 'file_change' && k.diff) return k.diff;
+		if (k.type === 'workflow_stage_assigned') return JSON.stringify(k.input, null, 2);
+		if (k.type === 'interrupt_requested') return JSON.stringify(k.payload, null, 2);
+		if (k.type === 'interrupt_resolved') return JSON.stringify(k.decision, null, 2);
 		return '';
 	}
 

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Wire-contract version. Bumped when event kinds or task shapes change.
-/// v1 = 14 event kinds (pre-task-board). v2 = 20 (with task_* events).
-pub const WIRE_CONTRACT_VERSION: u32 = 2;
+/// v1 = 14 event kinds. v2 = 20 (task_*). v3 = 29 (workflow/interrupt/artifact/knowledge).
+pub const WIRE_CONTRACT_VERSION: u32 = 3;
 
 /// A task on the per-session board. Carries the full snapshot in every
 /// `task_*` event so consumers don't have to round-trip Redis to render.

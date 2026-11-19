@@ -417,6 +417,7 @@ mod tests {
             session_id: uuid::Uuid::new_v4(),
             agent_name: "test".to_string(),
             project_id: None,
+            run_id: None,
         }
     }
 

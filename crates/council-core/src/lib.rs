@@ -14,6 +14,7 @@ pub mod providers;
 pub mod session;
 pub mod task;
 pub mod tool;
+pub mod workflow;
 
 pub use agent::{AgentSpec, ModelConfig, PromptConfig, ToolsConfig};
 pub use board_store::{BoardError, BoardStore};
@@ -31,3 +32,8 @@ pub use task::{
     Task, TaskCommand, TaskCommandEnvelope, TaskPatch, TaskStatus, WIRE_CONTRACT_VERSION,
 };
 pub use tool::{Tool, ToolContext, ToolOutput};
+pub use workflow::{
+    ArtifactKind, BugfixTarget, CompanyState, EngineeringState, InterruptKind, PrdStatus,
+    QaEscalationAction, ResumeDecision, WorkflowCommand, WorkflowCommandEnvelope, WorkflowStage,
+    WorkflowStatus, WORKFLOW_COMMANDS_CHANNEL,
+};

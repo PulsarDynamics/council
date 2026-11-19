@@ -922,6 +922,7 @@ mod tests {
             session_id: Uuid::new_v4(),
             agent_name: "market_researcher".into(),
             project_id: Some(Uuid::new_v4()),
+            run_id: None,
         }
     }
 

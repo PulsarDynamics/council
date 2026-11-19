@@ -1,7 +1,7 @@
-//! The wire-contract event enum. Twenty kinds as of WIRE_CONTRACT_VERSION 2
-//! (the task board adds six). Every event has a stable `id` (UUID v4), a
-//! `session_id` it belongs to, an ISO-8601 `timestamp`, and a `kind`
-//! discriminator. Adding a new event kind is a breaking change to the wire
+//! The wire-contract event enum. Twenty-nine kinds as of WIRE_CONTRACT_VERSION 3
+//! (workflow, HITL interrupt, artifact, and knowledge events add nine). Every event
+//! has a stable `id` (UUID v4), a `session_id` it belongs to, an ISO-8601 `timestamp`,
+//! and a `kind` discriminator. Adding a new event kind is a breaking change to the wire
 //! contract — bump `WIRE_CONTRACT_VERSION` (in `task.rs`) and update the
 //! UI's TypeScript types in `ui/src/lib/types.ts` in the same PR.
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::task::Task;
+use crate::workflow::{ArtifactKind, InterruptKind, WorkflowStage};
 
 pub type EventId = Uuid;
 
@@ -32,7 +33,7 @@ impl Event {
     }
 }
 
-/// The 12 event kinds that flow over Redis pub/sub and over the WebSocket to the UI.
+/// The 29 event kinds that flow over Redis pub/sub and over the WebSocket to the UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
@@ -102,6 +103,66 @@ pub enum EventKind {
     TaskFailed { task: Task },
     /// A task was cancelled. `error` field on the task carries the reason.
     TaskCancelled { task: Task },
+    // ----- workflow, HITL, artifacts, knowledge (added in WIRE_CONTRACT_VERSION 3) -----
+    /// A durable workflow run started.
+    WorkflowStarted {
+        run_id: Uuid,
+        project_id: Uuid,
+        template: String,
+        idea: String,
+    },
+    /// The workflow engine assigned an executable stage to its subscribed agent(s).
+    WorkflowStageAssigned {
+        run_id: Uuid,
+        project_id: Uuid,
+        stage: WorkflowStage,
+        input: serde_json::Value,
+    },
+    /// A durable workflow transitioned between stages.
+    WorkflowStageChanged {
+        run_id: Uuid,
+        from_stage: WorkflowStage,
+        to_stage: WorkflowStage,
+        retry_count: u32,
+    },
+    /// A durable workflow completed successfully.
+    WorkflowCompleted { run_id: Uuid, summary: String },
+    /// A durable workflow failed at `stage`.
+    WorkflowFailed {
+        run_id: Uuid,
+        stage: WorkflowStage,
+        error: String,
+    },
+    /// A human-in-the-loop interrupt was created and awaits resolution.
+    InterruptRequested {
+        interrupt_id: Uuid,
+        run_id: Uuid,
+        kind: InterruptKind,
+        payload: serde_json::Value,
+    },
+    /// A pending human-in-the-loop interrupt was resolved by an operator.
+    InterruptResolved {
+        interrupt_id: Uuid,
+        run_id: Uuid,
+        kind: InterruptKind,
+        decision: serde_json::Value,
+    },
+    /// A versioned workflow artifact was stored in PostgreSQL.
+    ArtifactCreated {
+        artifact_id: Uuid,
+        run_id: Uuid,
+        kind: ArtifactKind,
+        version: i32,
+        title: String,
+        created_by: String,
+    },
+    /// A document or artifact was chunked and indexed into Qdrant.
+    KnowledgeIndexed {
+        doc_id: Uuid,
+        collection: String,
+        source_uri: String,
+        chunk_count: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -146,5 +207,106 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::to_value(&event).unwrap();
         assert_eq!(v["kind"]["type"], "agent_message");
+    }
+
+    #[test]
+    fn v3_workflow_events_use_snake_case_tags_and_roundtrip() {
+        let session_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let project_id = Uuid::new_v4();
+        let interrupt_id = Uuid::new_v4();
+        let artifact_id = Uuid::new_v4();
+        let doc_id = Uuid::new_v4();
+
+        let cases = vec![
+            (
+                "workflow_started",
+                EventKind::WorkflowStarted {
+                    run_id,
+                    project_id,
+                    template: "ai_company".into(),
+                    idea: "SaaS billing".into(),
+                },
+            ),
+            (
+                "workflow_stage_assigned",
+                EventKind::WorkflowStageAssigned {
+                    run_id,
+                    project_id,
+                    stage: WorkflowStage::MarketResearch,
+                    input: serde_json::json!({ "idea": "SaaS billing" }),
+                },
+            ),
+            (
+                "workflow_stage_changed",
+                EventKind::WorkflowStageChanged {
+                    run_id,
+                    from_stage: WorkflowStage::MarketResearch,
+                    to_stage: WorkflowStage::PrdPlanner,
+                    retry_count: 0,
+                },
+            ),
+            (
+                "workflow_completed",
+                EventKind::WorkflowCompleted {
+                    run_id,
+                    summary: "All checks passed".into(),
+                },
+            ),
+            (
+                "workflow_failed",
+                EventKind::WorkflowFailed {
+                    run_id,
+                    stage: WorkflowStage::QaRunner,
+                    error: "build failed".into(),
+                },
+            ),
+            (
+                "interrupt_requested",
+                EventKind::InterruptRequested {
+                    interrupt_id,
+                    run_id,
+                    kind: InterruptKind::PrdReview,
+                    payload: serde_json::json!({ "prd_markdown": "# PRD" }),
+                },
+            ),
+            (
+                "interrupt_resolved",
+                EventKind::InterruptResolved {
+                    interrupt_id,
+                    run_id,
+                    kind: InterruptKind::PrdReview,
+                    decision: serde_json::json!({ "approved": true }),
+                },
+            ),
+            (
+                "artifact_created",
+                EventKind::ArtifactCreated {
+                    artifact_id,
+                    run_id,
+                    kind: ArtifactKind::Prd,
+                    version: 1,
+                    title: "Core PRD".into(),
+                    created_by: "prd_planner".into(),
+                },
+            ),
+            (
+                "knowledge_indexed",
+                EventKind::KnowledgeIndexed {
+                    doc_id,
+                    collection: "project_1".into(),
+                    source_uri: "artifact://prd/v1".into(),
+                    chunk_count: 4,
+                },
+            ),
+        ];
+
+        for (expected_tag, kind) in cases {
+            let ev = Event::new(session_id, kind);
+            let val = serde_json::to_value(&ev).unwrap();
+            assert_eq!(val["kind"]["type"], expected_tag);
+            let back: Event = serde_json::from_value(val).unwrap();
+            assert_eq!(back.id, ev.id);
+        }
     }
 }

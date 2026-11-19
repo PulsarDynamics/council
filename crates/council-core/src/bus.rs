@@ -29,6 +29,24 @@ pub mod channels {
     /// Task board state events (TaskCreated, TaskClaimed, …). Agents opt
     /// in by adding this to their `subscribes` list.
     pub const TASKS: &str = "tasks";
+    /// Durable workflow, HITL interrupt, artifact, and knowledge events.
+    pub const WORKFLOW: &str = "workflow";
+    /// Stage dispatch channel for market research agents.
+    pub const STAGE_MARKET_RESEARCH: &str = "stage:market_research";
+    /// Stage dispatch channel for PRD planning agents.
+    pub const STAGE_PRD_PLANNER: &str = "stage:prd_planner";
+    /// Stage dispatch channel for Phase 3 combined architect & implementation stage.
+    pub const STAGE_ARCHITECT_AND_CODE: &str = "stage:architect_and_code";
+    /// Stage dispatch channel for system architect agents.
+    pub const STAGE_ARCHITECT: &str = "stage:architect";
+    /// Stage dispatch channel for parallel backend developer agents.
+    pub const STAGE_BACKEND_DEV: &str = "stage:backend_dev";
+    /// Stage dispatch channel for parallel frontend developer agents.
+    pub const STAGE_FRONTEND_DEV: &str = "stage:frontend_dev";
+    /// Stage dispatch channel for worktree integrator agents.
+    pub const STAGE_INTEGRATOR: &str = "stage:integrator";
+    /// Stage dispatch channel for QA verification agents.
+    pub const STAGE_QA_RUNNER: &str = "stage:qa_runner";
 }
 
 /// Redis channel that carries `TaskCommandEnvelope`s from agents to the

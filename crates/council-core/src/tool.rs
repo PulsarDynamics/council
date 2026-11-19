@@ -14,6 +14,7 @@ pub struct ToolContext {
     pub session_id: Uuid,
     pub agent_name: String,
     pub project_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
 }
 
 #[async_trait]

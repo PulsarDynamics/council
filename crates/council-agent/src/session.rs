@@ -123,6 +123,87 @@ impl SessionState {
                         task.error.as_deref().unwrap_or("?")
                     )
                 }
+                EventKind::WorkflowStarted {
+                    run_id,
+                    template,
+                    idea,
+                    ..
+                } => {
+                    format!("workflow_started: {run_id} ({template}): {}", truncate(idea, 160))
+                }
+                EventKind::WorkflowStageAssigned { run_id, stage, .. } => {
+                    format!("workflow_stage_assigned: {run_id} -> {}", stage.as_str())
+                }
+                EventKind::WorkflowStageChanged {
+                    run_id,
+                    from_stage,
+                    to_stage,
+                    retry_count,
+                } => {
+                    format!(
+                        "workflow_stage_changed: {run_id} {} -> {} (retry={retry_count})",
+                        from_stage.as_str(),
+                        to_stage.as_str()
+                    )
+                }
+                EventKind::WorkflowCompleted { run_id, summary } => {
+                    format!("workflow_completed: {run_id}: {}", truncate(summary, 160))
+                }
+                EventKind::WorkflowFailed {
+                    run_id,
+                    stage,
+                    error,
+                } => {
+                    format!(
+                        "workflow_failed: {run_id} at {}: {}",
+                        stage.as_str(),
+                        truncate(error, 160)
+                    )
+                }
+                EventKind::InterruptRequested {
+                    interrupt_id,
+                    run_id,
+                    kind,
+                    ..
+                } => {
+                    format!(
+                        "interrupt_requested: {interrupt_id} ({}) on {run_id}",
+                        kind.as_str()
+                    )
+                }
+                EventKind::InterruptResolved {
+                    interrupt_id,
+                    run_id,
+                    kind,
+                    ..
+                } => {
+                    format!(
+                        "interrupt_resolved: {interrupt_id} ({}) on {run_id}",
+                        kind.as_str()
+                    )
+                }
+                EventKind::ArtifactCreated {
+                    kind,
+                    version,
+                    title,
+                    created_by,
+                    ..
+                } => {
+                    format!(
+                        "artifact_created: {} v{version} {title:?} by {created_by}",
+                        kind.as_str()
+                    )
+                }
+                EventKind::KnowledgeIndexed {
+                    collection,
+                    source_uri,
+                    chunk_count,
+                    ..
+                } => {
+                    format!(
+                        "knowledge_indexed: {source_uri} into {collection} ({chunk_count} chunks)"
+                    )
+                }
             };
             out.push_str("- ");
             out.push_str(&kind);

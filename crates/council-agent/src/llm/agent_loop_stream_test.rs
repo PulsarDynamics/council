@@ -75,6 +75,15 @@ fn event_type_name(k: &EventKind) -> &'static str {
         EventKind::TaskCompleted { .. } => "task_completed",
         EventKind::TaskFailed { .. } => "task_failed",
         EventKind::TaskCancelled { .. } => "task_cancelled",
+        EventKind::WorkflowStarted { .. } => "workflow_started",
+        EventKind::WorkflowStageAssigned { .. } => "workflow_stage_assigned",
+        EventKind::WorkflowStageChanged { .. } => "workflow_stage_changed",
+        EventKind::WorkflowCompleted { .. } => "workflow_completed",
+        EventKind::WorkflowFailed { .. } => "workflow_failed",
+        EventKind::InterruptRequested { .. } => "interrupt_requested",
+        EventKind::InterruptResolved { .. } => "interrupt_resolved",
+        EventKind::ArtifactCreated { .. } => "artifact_created",
+        EventKind::KnowledgeIndexed { .. } => "knowledge_indexed",
     }
 }
 

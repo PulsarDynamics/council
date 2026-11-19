@@ -19,6 +19,31 @@ export type TaskStatus =
 	| 'failed'
 	| 'cancelled';
 
+export type WorkflowStage =
+	| 'market_research'
+	| 'prd_planner'
+	| 'human_approval'
+	| 'architect_and_code'
+	| 'architect'
+	| 'backend_dev'
+	| 'frontend_dev'
+	| 'integrator'
+	| 'qa_runner'
+	| 'human_escalation'
+	| 'completed'
+	| 'aborted';
+
+export type WorkflowStatus = 'running' | 'waiting_human' | 'completed' | 'failed' | 'aborted';
+
+export type InterruptKind = 'prd_review' | 'qa_escalation' | 'ask_user';
+
+export type ArtifactKind =
+	| 'market_research'
+	| 'prd'
+	| 'architecture_spec'
+	| 'api_contract'
+	| 'qa_report';
+
 export type EventKind =
 	| { type: 'user_message'; content: string }
 	| { type: 'agent_message'; agent: string; content: string }
@@ -53,7 +78,61 @@ export type EventKind =
 	| { type: 'task_updated'; task: Task; changes: string[] }
 	| { type: 'task_completed'; task: Task }
 	| { type: 'task_failed'; task: Task }
-	| { type: 'task_cancelled'; task: Task };
+	| { type: 'task_cancelled'; task: Task }
+	// ----- workflow, HITL, artifacts, knowledge (wire contract v3) -----
+	| {
+			type: 'workflow_started';
+			run_id: string;
+			project_id: string;
+			template: string;
+			idea: string;
+	  }
+	| {
+			type: 'workflow_stage_assigned';
+			run_id: string;
+			project_id: string;
+			stage: WorkflowStage;
+			input: unknown;
+	  }
+	| {
+			type: 'workflow_stage_changed';
+			run_id: string;
+			from_stage: WorkflowStage;
+			to_stage: WorkflowStage;
+			retry_count: number;
+	  }
+	| { type: 'workflow_completed'; run_id: string; summary: string }
+	| { type: 'workflow_failed'; run_id: string; stage: WorkflowStage; error: string }
+	| {
+			type: 'interrupt_requested';
+			interrupt_id: string;
+			run_id: string;
+			kind: InterruptKind;
+			payload: unknown;
+	  }
+	| {
+			type: 'interrupt_resolved';
+			interrupt_id: string;
+			run_id: string;
+			kind: InterruptKind;
+			decision: unknown;
+	  }
+	| {
+			type: 'artifact_created';
+			artifact_id: string;
+			run_id: string;
+			kind: ArtifactKind;
+			version: number;
+			title: string;
+			created_by: string;
+	  }
+	| {
+			type: 'knowledge_indexed';
+			doc_id: string;
+			collection: string;
+			source_uri: string;
+			chunk_count: number;
+	  };
 
 export interface Task {
 	id: SessionId; // UUID v4

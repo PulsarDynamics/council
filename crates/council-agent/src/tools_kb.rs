@@ -321,6 +321,7 @@ mod tests {
             session_id: Uuid::new_v4(),
             agent_name: "researcher".into(),
             project_id,
+            run_id: None,
         }
     }
 

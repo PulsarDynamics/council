@@ -297,5 +297,23 @@ export function eventKindLabel(event: Event): string {
 			return `task failed: ${k.task.title}`;
 		case 'task_cancelled':
 			return `task cancelled: ${k.task.title}`;
+		case 'workflow_started':
+			return `workflow started (${k.template})`;
+		case 'workflow_stage_assigned':
+			return `stage assigned: ${k.stage}`;
+		case 'workflow_stage_changed':
+			return `stage: ${k.from_stage} → ${k.to_stage}`;
+		case 'workflow_completed':
+			return 'workflow completed';
+		case 'workflow_failed':
+			return `workflow failed: ${k.stage}`;
+		case 'interrupt_requested':
+			return `interrupt: ${k.kind}`;
+		case 'interrupt_resolved':
+			return `interrupt resolved: ${k.kind}`;
+		case 'artifact_created':
+			return `artifact: ${k.kind} v${k.version}`;
+		case 'knowledge_indexed':
+			return `indexed ${k.chunk_count} chunks`;
 	}
 }

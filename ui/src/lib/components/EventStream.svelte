@@ -32,7 +32,22 @@
 	let streamingBufs: Record<string, Record<string, string>> = $state({});
 
 	// Per-kind glyph + channel for the terminal-style row.
-	type DisplayKind = 'message' | 'thinking' | 'tool' | 'status' | 'system' | 'error' | 'llm' | 'session' | 'file' | 'delta' | 'task';
+	type DisplayKind =
+		| 'message'
+		| 'thinking'
+		| 'tool'
+		| 'status'
+		| 'system'
+		| 'error'
+		| 'llm'
+		| 'session'
+		| 'file'
+		| 'delta'
+		| 'task'
+		| 'workflow'
+		| 'interrupt'
+		| 'artifact'
+		| 'knowledge';
 	function classify(k: EventKind): DisplayKind {
 		switch (k.type) {
 			case 'agent_message':
@@ -66,6 +81,19 @@
 			case 'task_failed':
 			case 'task_cancelled':
 				return 'task';
+			case 'workflow_started':
+			case 'workflow_stage_assigned':
+			case 'workflow_stage_changed':
+			case 'workflow_completed':
+			case 'workflow_failed':
+				return 'workflow';
+			case 'interrupt_requested':
+			case 'interrupt_resolved':
+				return 'interrupt';
+			case 'artifact_created':
+				return 'artifact';
+			case 'knowledge_indexed':
+				return 'knowledge';
 		}
 	}
 
@@ -109,6 +137,24 @@
 				return '!';
 			case 'task_cancelled':
 				return '×';
+			case 'workflow_started':
+				return '▶';
+			case 'workflow_stage_assigned':
+				return '→';
+			case 'workflow_stage_changed':
+				return '⇒';
+			case 'workflow_completed':
+				return '✓';
+			case 'workflow_failed':
+				return '!';
+			case 'interrupt_requested':
+				return '⏸';
+			case 'interrupt_resolved':
+				return '⏯';
+			case 'artifact_created':
+				return '▤';
+			case 'knowledge_indexed':
+				return '◈';
 		}
 	}
 
@@ -154,6 +200,24 @@
 				return `✗ ${k.task.title}: ${k.task.error ?? '?'}`;
 			case 'task_cancelled':
 				return `× ${k.task.title}`;
+			case 'workflow_started':
+				return `workflow (${k.template}): ${k.idea}`;
+			case 'workflow_stage_assigned':
+				return `assigned stage ${k.stage}`;
+			case 'workflow_stage_changed':
+				return `${k.from_stage} → ${k.to_stage} (retry ${k.retry_count})`;
+			case 'workflow_completed':
+				return k.summary;
+			case 'workflow_failed':
+				return `${k.stage} failed: ${k.error}`;
+			case 'interrupt_requested':
+				return `awaiting ${k.kind}`;
+			case 'interrupt_resolved':
+				return `resumed ${k.kind}`;
+			case 'artifact_created':
+				return `${k.kind} v${k.version}: ${k.title} (by ${k.created_by})`;
+			case 'knowledge_indexed':
+				return `indexed ${k.source_uri} → ${k.collection} (${k.chunk_count} chunks)`;
 		}
 	}
 
