@@ -11,16 +11,20 @@
 	 * need the parent to pass anything in.
 	 */
 
-	type NavTarget = 'console' | 'history' | 'settings';
+	type NavTarget = 'console' | 'company' | 'knowledge' | 'history' | 'settings';
 
 	const links: { id: NavTarget; label: string; href: string }[] = [
 		{ id: 'console', label: 'console', href: '/' },
+		{ id: 'company', label: 'company', href: '/company' },
+		{ id: 'knowledge', label: 'knowledge', href: '/knowledge' },
 		{ id: 'history', label: 'history', href: '/history' },
 		{ id: 'settings', label: 'settings', href: '/settings' }
 	];
 
 	function activeFor(path: string): NavTarget {
 		if (path === '/' || path.startsWith('/?')) return 'console';
+		if (path.startsWith('/company')) return 'company';
+		if (path.startsWith('/knowledge')) return 'knowledge';
 		if (path.startsWith('/history')) return 'history';
 		if (path.startsWith('/settings')) return 'settings';
 		return 'console';

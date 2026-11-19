@@ -216,6 +216,27 @@
 		!!activeSessionId && !sessionTerminated.has(activeSessionId)
 	);
 
+	// Track any active HITL interrupt emitted on the live wire whose interrupt_id
+	// has not yet seen a corresponding `interrupt_resolved` event.
+	const pendingWireInterrupt = $derived.by(() => {
+		const resolved = new Set<string>();
+		let latest: { interrupt_id: string; run_id: string; kind: string } | null = null;
+		for (const env of events) {
+			const k = env.event.kind;
+			if (k.type === 'interrupt_resolved') {
+				resolved.add(k.interrupt_id);
+			} else if (k.type === 'interrupt_requested') {
+				latest = {
+					interrupt_id: k.interrupt_id,
+					run_id: k.run_id,
+					kind: k.kind
+				};
+			}
+		}
+		if (!latest || resolved.has(latest.interrupt_id)) return null;
+		return latest;
+	});
+
 	const sourceLabel = $derived.by(() => {
 		if (streamSource === 'orchestrator') return 'live';
 		if (streamSource === 'mock') return 'mock stream';
@@ -249,6 +270,29 @@
 			<span class="text-muted-foreground/70">{activeSessionId.slice(0, 8)}</span>
 		{/if}
 	</div>
+
+	{#if pendingWireInterrupt}
+		<div
+			role="status"
+			class="border-primary/50 bg-primary/12 flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 font-mono text-xs"
+		>
+			<div class="flex items-center gap-2">
+				<span class="bg-primary size-2 animate-pulse rounded-full"></span>
+				<span class="text-primary font-semibold">
+					Human decision required ({pendingWireInterrupt.kind})
+				</span>
+				<span class="text-muted-foreground">
+					run {pendingWireInterrupt.run_id.slice(0, 8)}
+				</span>
+			</div>
+			<a
+				href={`/company?run=${encodeURIComponent(pendingWireInterrupt.run_id)}`}
+				class="bg-primary text-primary-foreground hover:opacity-90 rounded px-2.5 py-1 text-[11px] font-semibold transition-opacity"
+			>
+				Review in Company →
+			</a>
+		</div>
+	{/if}
 
 	<div class="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[220px_minmax(0,1fr)_260px_320px]">
 		<aside class="border-border hidden min-h-0 border-r lg:block">
