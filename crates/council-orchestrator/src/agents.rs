@@ -333,5 +333,29 @@ allowed = ["read_file"]
             );
         }
         assert_eq!(names.len(), 10);
+
+        for sandboxed in ["backend_dev", "frontend_dev", "integrator", "qa_runner"] {
+            let spec = pm
+                .specs()
+                .find(|s| s.name == sandboxed)
+                .unwrap_or_else(|| panic!("missing agent {sandboxed}"));
+            let sbx = spec
+                .effective_sandbox()
+                .unwrap_or_else(|| panic!("expected enabled sandbox on {sandboxed}"));
+            assert_eq!(sbx.network, council_core::SandboxNetwork::None);
+            assert!(sbx.read_only_root);
+            assert!(!sbx.allow_host_fallback);
+        }
+
+        for non_executing in ["planner", "market_researcher", "prd_planner", "architect"] {
+            let spec = pm
+                .specs()
+                .find(|s| s.name == non_executing)
+                .unwrap_or_else(|| panic!("missing agent {non_executing}"));
+            assert!(
+                spec.effective_sandbox().is_none(),
+                "did not expect active sandbox on non-executing agent {non_executing}"
+            );
+        }
     }
 }

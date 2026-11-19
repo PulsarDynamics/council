@@ -33,3 +33,14 @@ allowed = [
   "git_status", "git_diff", "git_log", "git_commit",
   "kb_search", "artifact_read", "complete_stage", "ask_user"
 ]
+
+[sandbox]
+enabled        = true
+image          = "rust:1.82-bookworm"
+network        = "none"
+memory_mb      = 2048
+cpus           = 2.0
+pids_limit     = 256
+timeout_secs   = 120
+read_only_root = true
+tmpfs_mb       = 512
