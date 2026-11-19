@@ -1117,6 +1117,46 @@ pub fn builtin_tools(
     ]
 }
 
+/// Canonical list of all 35 built-in tool names registered by [`builtin_tools`].
+#[allow(dead_code)]
+pub const BUILTIN_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "run_command",
+    "delegate_to",
+    "ask_user",
+    "search_code",
+    "web_search",
+    "web_scrape",
+    "memory_set",
+    "memory_get",
+    "memory_delete",
+    "memory_list",
+    "memory_search",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_commit",
+    "git_merge",
+    "create_task",
+    "claim_task",
+    "update_task",
+    "complete_task",
+    "fail_task",
+    "cancel_task",
+    "list_tasks",
+    "get_task",
+    "kb_ingest",
+    "kb_search",
+    "kb_get_document",
+    "kb_list_sources",
+    "artifact_write",
+    "artifact_read",
+    "complete_stage",
+];
+
 /// Build a filtered list of tools, keeping only those in `allowed`.
 pub fn filter_tools(tools: Vec<Arc<dyn Tool>>, allowed: &std::collections::BTreeSet<String>) -> Vec<Arc<dyn Tool>> {
     tools.into_iter().filter(|t| allowed.contains(t.name())).collect()
@@ -1258,6 +1298,44 @@ mod tests {
                 .await
                 .expect_err("symlink escape must be rejected");
             assert!(err_sym.contains("escapes workspace_root"), "got: {err_sym}");
+        }
+    }
+
+    #[test]
+    fn all_checked_in_agent_tomls_reference_known_builtin_tools() {
+        use std::collections::BTreeSet;
+
+        let unique: BTreeSet<&str> = BUILTIN_TOOL_NAMES.iter().copied().collect();
+        assert_eq!(unique.len(), 35, "expected 35 unique built-in tools");
+
+        fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let agents_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let mut tomls = Vec::new();
+        collect(&agents_dir, &mut tomls);
+        assert_eq!(tomls.len(), 10, "expected 10 checked-in agent TOMLs");
+
+        for path in tomls {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let spec: council_core::AgentSpec = toml::from_str(&text)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            for tool in &spec.tools.allowed {
+                assert!(
+                    unique.contains(tool.as_str()),
+                    "unknown tool {:?} in {}",
+                    tool,
+                    path.display()
+                );
+            }
         }
     }
 }

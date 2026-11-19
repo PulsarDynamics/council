@@ -316,8 +316,12 @@ allowed = ["read_file"]
         let pm = ProcessManager::load(&agents_dir, PathBuf::from("council-agent")).unwrap();
         let names: Vec<_> = pm.specs().map(|s| s.name.as_str()).collect();
         for expected in [
+            "architect",
+            "backend_dev",
             "designer",
+            "frontend_dev",
             "implementer",
+            "integrator",
             "market_researcher",
             "planner",
             "prd_planner",
@@ -328,5 +332,6 @@ allowed = ["read_file"]
                 "expected agent {expected:?} in {names:?}"
             );
         }
+        assert_eq!(names.len(), 10);
     }
 }
