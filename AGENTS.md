@@ -58,12 +58,14 @@ council/
 │   ├── council-store/              # PostgreSQL persistence + migrations (`sqlx`)
 │   ├── council-knowledge/          # Qdrant hybrid (dense + sparse RRF) + citations
 │   ├── council-orchestrator/       # `serve` subcommand — Axum + WS + agent process manager
-│   └── council-agent/              # `agent` subcommand — LLM client + 30 tools + TOML loader
+│   └── council-agent/              # `agent` subcommand — LLM client + 31 tools + TOML loader
 ├── agents/                         # starter agent TOML configs
 │   ├── planner.toml
 │   ├── designer.toml
 │   └── implementer.toml
 ├── examples/agents/                # bonus: researcher, code-reviewer, devops
+├── services/
+│   └── ingest/                     # optional Docling + ColBERT multimodal sidecar
 ├── ui/                             # SvelteKit (Svelte 5 + TS strict + Tailwind 4)
 ├── docs/
 │   ├── WIRE_CONTRACT.md            # the 20 event types (v2) — full schema
