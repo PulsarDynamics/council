@@ -24,7 +24,9 @@ pub enum KnowledgeError {
     Embedder(String),
 
     /// Existing Qdrant collection has a different dense vector dimension.
-    #[error("collection '{collection}' vector dimension mismatch: expected {expected}, found {actual}")]
+    #[error(
+        "collection '{collection}' vector dimension mismatch: expected {expected}, found {actual}"
+    )]
     DimensionMismatch {
         collection: String,
         expected: usize,

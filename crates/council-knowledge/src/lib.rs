@@ -178,10 +178,15 @@ impl KnowledgeService {
 
     /// Detect file format, extract text/pages (using the multimodal sidecar for PDFs/office/images),
     /// and index into Qdrant + Postgres.
-    pub async fn ingest_file(&self, req: IngestFileRequest) -> Result<IngestResult, KnowledgeError> {
+    pub async fn ingest_file(
+        &self,
+        req: IngestFileRequest,
+    ) -> Result<IngestResult, KnowledgeError> {
         let filename = req.filename.trim();
         if filename.is_empty() {
-            return Err(KnowledgeError::InvalidInput("filename must not be empty".into()));
+            return Err(KnowledgeError::InvalidInput(
+                "filename must not be empty".into(),
+            ));
         }
 
         let ext = Path::new(filename)
@@ -302,10 +307,14 @@ impl KnowledgeService {
     ) -> Result<IngestResult, KnowledgeError> {
         let collection = meta.collection.trim().to_string();
         if collection.is_empty() {
-            return Err(KnowledgeError::InvalidInput("collection must not be empty".into()));
+            return Err(KnowledgeError::InvalidInput(
+                "collection must not be empty".into(),
+            ));
         }
         if meta.source_uri.trim().is_empty() {
-            return Err(KnowledgeError::InvalidInput("source_uri must not be empty".into()));
+            return Err(KnowledgeError::InvalidInput(
+                "source_uri must not be empty".into(),
+            ));
         }
 
         let doc_id = if let Some(ref pg) = self.pg_store {
@@ -368,9 +377,7 @@ impl KnowledgeService {
                     format!("{doc_id}:{}", chunk.chunk_index).as_bytes(),
                 );
                 let sparse = tokenize_sparse(&chunk.text);
-                let multivector = multivectors
-                    .as_ref()
-                    .and_then(|mvs| mvs.get(idx).cloned());
+                let multivector = multivectors.as_ref().and_then(|mvs| mvs.get(idx).cloned());
                 points.push(KnowledgePoint {
                     id: point_id,
                     dense,
@@ -437,7 +444,9 @@ impl KnowledgeService {
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
         let q = query.trim();
         if q.is_empty() {
-            return Err(KnowledgeError::InvalidInput("query must not be empty".into()));
+            return Err(KnowledgeError::InvalidInput(
+                "query must not be empty".into(),
+            ));
         }
         let mut dense_batch = self.embedder.embed_batch(&[q.to_string()]).await?;
         let dense = dense_batch.pop().ok_or_else(|| {
@@ -582,22 +591,30 @@ mod tests {
             .await;
         Mock::given(method("PUT"))
             .and(path("/collections/col_file"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": true })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": true })),
+            )
             .mount(&qdrant)
             .await;
         Mock::given(method("PUT"))
             .and(path("/collections/col_file/index"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": true })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": true })),
+            )
             .mount(&qdrant)
             .await;
         Mock::given(method("POST"))
             .and(path("/collections/col_file/points/delete"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": {} })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": {} })),
+            )
             .mount(&qdrant)
             .await;
         Mock::given(method("PUT"))
             .and(path("/collections/col_file/points"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": {} })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": {} })),
+            )
             .expect(1)
             .mount(&qdrant)
             .await;
@@ -623,7 +640,9 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(matches!(pdf_err, KnowledgeError::InvalidInput(msg) if msg.contains("COUNCIL_INGEST_URL")));
+        assert!(
+            matches!(pdf_err, KnowledgeError::InvalidInput(msg) if msg.contains("COUNCIL_INGEST_URL"))
+        );
 
         let res = service
             .ingest_file(IngestFileRequest {

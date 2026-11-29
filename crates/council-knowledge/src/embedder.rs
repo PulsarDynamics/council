@@ -329,6 +329,9 @@ mod tests {
             .embed_batch(&["first".into(), "second".into()])
             .await
             .expect("embed_batch");
-        assert_eq!(out, vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]);
+        assert_eq!(
+            out,
+            vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]
+        );
     }
 }

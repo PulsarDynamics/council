@@ -60,7 +60,9 @@ async fn qdrant_hybrid_ingest_search_and_citations() {
             source_type: SourceType::Code,
             source_uri: "crates/auth/src/token.rs".into(),
             title: "token.rs".into(),
-            content: "pub fn verify_jwt_signature(token: &str) -> bool {\n    !token.is_empty()\n}\n".into(),
+            content:
+                "pub fn verify_jwt_signature(token: &str) -> bool {\n    !token.is_empty()\n}\n"
+                    .into(),
             metadata: json!({ "lang": "rust" }),
             ingested_by: "architect".into(),
         })
@@ -168,10 +170,7 @@ async fn qdrant_multivector_maxsim_two_stage_rerank() {
                         indices: vec![1],
                         values: vec![1.0],
                     },
-                    multivector: Some(vec![
-                        vec![0.0, 1.0, 0.0, 0.0],
-                        vec![0.0, 0.0, 1.0, 0.0],
-                    ]),
+                    multivector: Some(vec![vec![0.0, 1.0, 0.0, 0.0], vec![0.0, 0.0, 1.0, 0.0]]),
                     payload: PointPayload {
                         doc_id: doc_other,
                         project_id: None,
@@ -198,10 +197,7 @@ async fn qdrant_multivector_maxsim_two_stage_rerank() {
                         indices: vec![1],
                         values: vec![1.0],
                     },
-                    multivector: Some(vec![
-                        vec![0.0, 0.0, 0.0, 1.0],
-                        vec![1.0, 0.0, 0.0, 0.0],
-                    ]),
+                    multivector: Some(vec![vec![0.0, 0.0, 0.0, 1.0], vec![1.0, 0.0, 0.0, 0.0]]),
                     payload: PointPayload {
                         doc_id: doc_exact,
                         project_id: None,

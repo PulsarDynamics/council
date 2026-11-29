@@ -14,9 +14,7 @@ use uuid::Uuid;
 
 use crate::error::KnowledgeError;
 use crate::sparse::SparseVector;
-use crate::types::{
-    Citation, DocumentChunk, SearchFilter, SearchHit, SourceSummary, SourceType,
-};
+use crate::types::{Citation, DocumentChunk, SearchFilter, SearchHit, SourceSummary, SourceType};
 
 const USER_AGENT: &str = concat!("council-knowledge/", env!("CARGO_PKG_VERSION"));
 const SCROLL_PAGE_SIZE: usize = 100;
@@ -226,7 +224,11 @@ impl QdrantBackend {
                 body["offset"] = off.clone();
             }
 
-            let resp = self.with_auth(self.http.post(&url)).json(&body).send().await?;
+            let resp = self
+                .with_auth(self.http.post(&url))
+                .json(&body)
+                .send()
+                .await?;
             if resp.status() == StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
             }
@@ -324,7 +326,12 @@ impl KnowledgeBackend for QdrantBackend {
         if !create_resp.status().is_success() {
             return Err(qdrant_err("PUT", &url, create_resp).await);
         }
-        debug!(collection, dense_dim, ?multivector_dim, "created Qdrant hybrid collection");
+        debug!(
+            collection,
+            dense_dim,
+            ?multivector_dim,
+            "created Qdrant hybrid collection"
+        );
         self.create_payload_indexes(collection).await;
         Ok(())
     }
@@ -337,7 +344,10 @@ impl KnowledgeBackend for QdrantBackend {
         if points.is_empty() {
             return Ok(());
         }
-        let url = format!("{}/collections/{collection}/points?wait=true", self.base_url);
+        let url = format!(
+            "{}/collections/{collection}/points?wait=true",
+            self.base_url
+        );
         let serialized: Vec<Value> = points
             .into_iter()
             .map(|p| {

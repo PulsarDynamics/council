@@ -203,7 +203,10 @@ mod tests {
         assert!(md.contains("- Starter: $19/mo"), "got:\n{md}");
         assert!(md.contains("| Tier | Quota |"), "got:\n{md}");
         assert!(md.contains("| Pro | 100k chunks |"), "got:\n{md}");
-        assert!(md.contains("```\ncurl https://api.acme.dev/health\n```"), "got:\n{md}");
+        assert!(
+            md.contains("```\ncurl https://api.acme.dev/health\n```"),
+            "got:\n{md}"
+        );
         assert!(!md.contains("Home"));
         assert!(!md.contains("Copyright 2026"));
         assert!(!md.contains("ignore me"));

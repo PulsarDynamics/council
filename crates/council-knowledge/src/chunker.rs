@@ -98,11 +98,7 @@ fn chunk_code(content: &str) -> Vec<Chunk> {
     chunks
 }
 
-fn chunk_markdown_or_prose(
-    content: &str,
-    page: Option<u32>,
-    bbox: Option<[f32; 4]>,
-) -> Vec<Chunk> {
+fn chunk_markdown_or_prose(content: &str, page: Option<u32>, bbox: Option<[f32; 4]>) -> Vec<Chunk> {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return Vec::new();
@@ -200,11 +196,7 @@ fn flush_prose_chunk(
     section: Option<String>,
     chunks: &mut Vec<Chunk>,
 ) {
-    let text = buf
-        .iter()
-        .map(|(_, s)| *s)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = buf.iter().map(|(_, s)| *s).collect::<Vec<_>>().join("\n");
     if text.trim().is_empty() {
         return;
     }
@@ -238,7 +230,11 @@ mod tests {
         md.push_str("\n\n## Pricing Tiers\n\nStarter is $19/mo.\nEnterprise is custom.\n");
 
         let chunks = chunk_text(&md, SourceType::Markdown);
-        assert!(chunks.len() >= 2, "expected heading split, got {}", chunks.len());
+        assert!(
+            chunks.len() >= 2,
+            "expected heading split, got {}",
+            chunks.len()
+        );
         assert_eq!(chunks[0].section.as_deref(), Some("# Market Research"));
         assert_eq!(chunks[0].line_start, Some(1));
         assert_eq!(
