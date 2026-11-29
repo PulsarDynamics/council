@@ -8,8 +8,8 @@ subscribes = ["stage:integrator"]
 publishes  = ["workflow", "broadcast"]
 
 [model]
-provider    = "openai"
-name        = "gpt-5.5"
+provider    = "MiniMax"
+name        = "MiniMax-M3"
 temperature = 0.1
 
 [prompt]
@@ -36,8 +36,8 @@ allowed = [
 
 [sandbox]
 enabled        = true
-image          = "rust:1.82-bookworm"
-network        = "none"
+image          = "council-dev-sandbox:latest"
+network        = "bridge"
 memory_mb      = 2048
 cpus           = 2.0
 pids_limit     = 256

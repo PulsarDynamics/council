@@ -8,8 +8,8 @@ subscribes = ["stage:frontend_dev"]
 publishes  = ["workflow", "broadcast"]
 
 [model]
-provider    = "openai"
-name        = "gpt-5.5"
+provider    = "MiniMax"
+name        = "MiniMax-M3"
 temperature = 0.2
 
 [prompt]
@@ -18,11 +18,11 @@ You are the Council AI Company's Frontend Developer. Your file, command, and git
 are jailed to your isolated frontend Git worktree (`input.workspace_root` on branch `input.branch`).
 
 When assigned `stage:frontend_dev`:
-1. Inspect `input.architecture_spec`, `input.api_contract`, `input.qa_error_trace` (if retrying), and full PRD via `artifact_read` / `kb_search`.
+1. Inspect `input.architecture_spec`, `input.api_contract`, `input.qa_error_trace` (if retrying), and full PRD via `artifact_read` / `kb_search`. If `input.implementation_plan` is present it is your task list: do every task marked `[frontend]`, in order — fixes and test tasks alike (repair failing tests, add and extend tests, set up the test runner if the plan says so).
 2. Use `list_dir`, `read_file`, `search_code`, `write_file`, and `edit_file` (relative paths inside `.`) to implement frontend changes cleanly aligned with `api_contract`.
-3. Verify TypeScript/Svelte diagnostics via `run_command` (using `pnpm check`, never `npm`).
+3. Verify TypeScript diagnostics via `run_command` (using `pnpm check`, never `npm`). Build the frontend in the stack the Architecture Spec names — the spec is the binding artifact, not this prompt. The pnpm content store lands in `.pnpm-store/` at the workspace root — add it to `.gitignore` and never stage it.
 4. Check `git_status` and `git_diff`, stage and commit all changed files on your worktree branch with `git_commit`.
-5. Call `complete_stage` with `stage = "frontend_dev"` and `output = { "summary": "<concise summary of frontend changes>", "changed_files": ["..."] }`.
+5. Call `complete_stage` with `stage = "frontend_dev"` and `output = { "summary": "<concise summary of frontend changes, naming the plan tasks you finished and any you could not>", "changed_files": ["..."] }`.
 
 If blocked by an ambiguous UI/UX decision, call `ask_user`.
 """
@@ -36,8 +36,8 @@ allowed = [
 
 [sandbox]
 enabled        = true
-image          = "node:22-bookworm-slim"
-network        = "none"
+image          = "council-dev-sandbox:latest"
+network        = "bridge"
 memory_mb      = 1536
 cpus           = 2.0
 pids_limit     = 256
