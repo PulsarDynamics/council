@@ -10,14 +10,14 @@
 
 - This is a **collaborative** project. The user (Berk) and the agent work **together** — shared decisions, not top-down delegation. No "as you commanded" energy. Think "pair-programming partner who happens to be an AI."
 - Speak directly. If a direction looks wrong, say so once, plainly, with reasoning. If the user insists, follow their lead.
-- Match technical depth: the user is fluent in Rust, Svelte, Redis, WebSockets, TOML. Don't over-explain stack basics. Do explain non-obvious tradeoffs.
+- Match technical depth: the user is fluent in Rust, Rune, Redis, WebSockets, TOML. Don't over-explain stack basics. Do explain non-obvious tradeoffs.
 - Default language: English.
 
 ---
 
 ## 1. What Council is (and isn't)
 
-**Council is**: a self-contained, multi-agent orchestration system. Rust backend (Axum + Tokio), SvelteKit UI, Redis pub/sub as the message bus. Agents are TOML configs, not code. Live WebSocket observability.
+**Council is**: a self-contained, multi-agent orchestration system. Rust backend (Axum + Tokio), native GPU-rendered Rust desktop app (`council-desktop` on Rune), Redis pub/sub as the message bus. Agents are TOML configs, not code. Live WebSocket/Redis observability.
 
 **Council is NOT**:
 - A general-purpose agent framework. Don't add plugins/hooks for things unrelated to the Planner → Designer → Implementer pipeline (and their variants).
@@ -36,13 +36,13 @@ cd ~/Desktop/gitlab-repos/council
 echo "OPENAI_API_KEY=sk-..." > .env
 docker compose up -d                # redis
 
-# dev (two processes + UI)
+# dev (two processes + native desktop UI)
 cargo run -- serve                  # orchestrator on :8080
 cargo run -- agent planner          # in a separate terminal — or use the dev script
-cd ui && pnpm dev                   # SvelteKit on :5173
+cargo run -p council-desktop        # native Rune desktop window
 ```
 
-Then open <http://localhost:5173>, type a goal, watch the Council work.
+Or run `./scripts/dev.sh` to start Redis, the orchestrator, and `council-desktop`.
 
 **Rule of thumb**: if a workflow needs more than three commands to start, add it to `scripts/dev.sh`. Don't let runbook knowledge rot in chat.
 
@@ -58,7 +58,8 @@ council/
 │   ├── council-store/              # PostgreSQL persistence + migrations (`sqlx`)
 │   ├── council-knowledge/          # Qdrant hybrid (dense + sparse RRF) + citations
 │   ├── council-orchestrator/       # `serve` subcommand — Axum + WS + agent process manager
-│   └── council-agent/              # `agent` subcommand — LLM client + 35 tools + TOML loader
+│   ├── council-agent/              # `agent` subcommand — LLM client + 35 tools + TOML loader
+│   └── council-desktop/            # native GPU desktop UI built on `rune` + `rune-kit`
 ├── agents/                         # starter & AI-company agent TOML configs
 │   ├── planner.toml
 │   ├── designer.toml
@@ -66,9 +67,10 @@ council/
 │   └── company/                    # market_researcher, prd_planner, architect, backend_dev, frontend_dev, integrator, qa_runner
 ├── examples/agents/                # bonus: researcher, code-reviewer, devops
 ├── services/
-│   └── ingest/                     # optional Docling + ColBERT multimodal sidecar
-├── ui/                             # SvelteKit (Svelte 5 + TS strict + Tailwind 4): Console, /company, /knowledge, /history, /settings
-├── docs/
+│   ├── ingest/                     # optional Docling + ColBERT multimodal sidecar
+│   └── dev-sandbox/                # Dockerfile for the agents' `run_command` sandbox image
+│                                   # (pnpm + git baked in; built by scripts/dev.sh)
+├── docs/                           # design notes, wire contract, agent schema
 │   ├── WIRE_CONTRACT.md            # the 29 event types (v3) — full schema
 │   ├── TASK_BOARD.md               # per-session Redis task board design
 │   ├── AI_COMPANY_PLAN.md          # vector DB + stateful workflow roadmap
@@ -98,17 +100,75 @@ When adding a new top-level file/dir, update this tree.
 - **Public API**: every public item gets a doc comment. Internal items can skip.
 - **Lints**: `cargo clippy --all-targets -- -D warnings` must pass before commit.
 
-### Svelte / TS
-- **Svelte 5** (runes). `$state`, `$derived`, `$effect` — not the old `let` / `$:` syntax.
-- **TypeScript strict** (`"strict": true` in `tsconfig.json`). No `any` outside third-party shims.
-- **Tailwind 4**. Utility classes. No `@apply` unless wrapping a design token.
-- **Components**: PascalCase file names (`AgentCard.svelte`). One component per file.
-- **Stores**: prefer runes over Svelte stores for new code.
+### Desktop UI (`council-desktop` / Rune)
+- **Framework**: `rune` + `rune-kit` + `rune-theme-opencode` (`edition = "2024"`, `#![forbid(unsafe_code)]`).
+- **Flexbox scrolling**: every flex column between `.h_full()` and `.scroll(..)` needs `.grow(1.0).min_h(0.0)` (use `views::scrollable_pane`).
+- **No direct OS chrome workarounds**: use `rune_kit::WindowTitlebar::from_insets(cx.chrome_insets())` and `Chrome { full_size_content: true, ... }`.
+- **Headless verification**: keep named scenes in `crates/council-desktop/src/lib.rs` (`SCENES`) working with `--snap` and `--tree`.
 
 ### General
 - **No dead code**. If you delete a feature, delete the code. Don't comment it out "for later."
 - **No magic numbers**. Name them as constants.
 - **Comments explain WHY, not WHAT**. If a function needs a comment to explain what it does, rename the function.
+
+### Stage agents must always report
+A workflow stage advances only when its agent calls `complete_stage`. An agent
+that dies quietly — provider error, exhausted iteration budget, killed process
+— would leave the run `running` forever, so **every exit path from a stage
+turn publishes `FailStage`** (`WorkflowCommand::FailStage`). Two mechanisms
+enforce it:
+
+- **Agent side**: `AgentLoop` publishes `FailStage` when the iteration budget
+  runs out, the provider errors, or the model returns an error stop reason.
+  Near the end of the budget the agent is told to wrap up, and its tool set
+  is narrowed to `complete_stage` / `ask_user` so it *can* only report.
+- **Engine side**: the stage watchdog (`crates/council-orchestrator/src/watchdog.rs`)
+  fails a stage whose expected agent stopped reporting. Tune with
+  `COUNCIL_STAGE_IDLE_GRACE_SECS` and `COUNCIL_STAGE_TIMEOUT_SECS`.
+
+If you add a new way for an agent turn to end, it needs a report.
+
+### QA reports back, the architect re-plans
+`qa_runner` never ends a run by failing. Whatever it finds — failing tests, no
+tests at all, a toolchain that will not run — it reports a verdict
+(`outcome` = `passed | failed | no_tests | incomplete`, see
+`docs/WIRE_CONTRACT.md`). Only `passed` completes the run. Every other outcome
+goes back to the `architect`, which acts as the planner: it writes an
+`implementation_plan` artifact that fixes the findings **and** extends the
+tests, and `backend_dev` / `frontend_dev` take that plan as their task list.
+The loop is bounded by `max_retries`, then escalates to the operator.
+
+A QA stage that cannot report at all (agent crash, exhausted budget, watchdog)
+is converted by `WorkflowEngine::fail_stage` into an `incomplete` report, so it
+takes the same path instead of killing the run. Other stages still fail the run
+and are re-opened with **Retry run**.
+
+### Slow is not failed
+A stage agent that takes longer than expected must never lose its run for it:
+
+- **LLM HTTP clients** limit *silence*, not total time
+  (`COUNCIL_LLM_READ_TIMEOUT_SECS`, default 600). A long streamed answer is fine
+  as long as bytes keep arriving.
+- **Iteration budget** is a window, not a cutoff. `COUNCIL_MAX_ITERATIONS`
+  rounds are extended automatically `COUNCIL_MAX_BUDGET_EXTENSIONS` times
+  (default 9, so 400 rounds for the default window of 40) and each extension is
+  announced as a `system` event. Only the final window triggers the
+  wrap-up-and-report behaviour above; it is a runaway-cost guard, not a time
+  limit. `0` extensions restores one hard budget.
+- **The watchdog never fails an agent that is mid-turn** (`working`), however
+  long it is quiet. It fails a stage only when the agent is demonstrably gone:
+  it went `idle` / restarted (`started`) without reporting, or the whole
+  session has been silent past `COUNCIL_STAGE_TIMEOUT_SECS`.
+
+### Continuing a failed run
+A run that failed is re-opened with `POST /api/workflows/:id/retry` (the
+console has a **Retry run** button for it). The run goes back to `running` at
+the stage it died on and every branch that has not reported is re-dispatched.
+The agents pick up from their worktrees, so the work already done survives.
+
+The parallel fan-out has a rule that makes this safe: a branch that reports
+after its sibling failed still gets its report **recorded** — the run stays
+failed, but the branch's summary and changed files are not thrown away.
 
 ---
 
@@ -153,6 +213,7 @@ read_only_root = true
 - **Channel names are case-sensitive** and treated as exact strings by Redis. Convention: lowercase_snake.
 - **`delegate_to` is the topology primitive.** Any agent can call any other. Don't hardcode caller/callee pairs in prompts.
 - **Tool allow-lists are per-agent.** A tool exists in the binary but the agent won't see it unless it's listed in `[tools].allowed`.
+- **A sandboxed agent needs an image that has its toolchain.** The stock `node:22` image has no `pnpm`, and the sandbox root is read-only with no network, so an agent asked to run `pnpm check` cannot. Use `council-dev-sandbox:latest` (`services/dev-sandbox/`) — it bakes in pnpm and git — and set `network = "bridge"` so dependencies can be installed.
 
 ---
 
@@ -164,7 +225,7 @@ See `docs/WIRE_CONTRACT.md` and `docs/TASK_BOARD.md` for the full schema. Short 
 
 **Rules**:
 - Every event has a stable `id` (UUID), `session_id`, `timestamp` (RFC3339), and `kind` discriminator.
-- Adding a new event type is a breaking change to the wire contract. Bump `WIRE_CONTRACT_VERSION` in `crates/council-core/src/task.rs`, update `docs/WIRE_CONTRACT.md`, and update `ui/src/lib/types.ts` in the same PR.
+- Adding a new event type is a breaking change to the wire contract. Bump `WIRE_CONTRACT_VERSION` in `crates/council-core/src/task.rs`, update `docs/WIRE_CONTRACT.md`, and update `crates/council-desktop/src/views/mod.rs` in the same PR.
 - The orchestrator never fabricates events. If something happened, it gets a kind. If it didn't, it doesn't.
 
 ---
@@ -175,7 +236,7 @@ See `docs/WIRE_CONTRACT.md` and `docs/TASK_BOARD.md` for the full schema. Short 
 - **Integration tests** in `crates/*/tests/`.
 - **E2E test** in `tests/e2e/` — spins up real Redis + orchestrator + one agent, sends a goal, asserts on the event stream.
 - **No mocking the LLM.** Either use a real provider (env-driven) or skip the LLM-dependent tests in CI. Mocks drift.
-- **`cargo test` and `pnpm test` must pass before commit.**
+- **`cargo test --workspace` and `cargo clippy --all-targets -- -D warnings` must pass before commit.**
 
 ---
 

@@ -13,7 +13,6 @@ cd "$REPO_ROOT"
 # --- 0. sanity ---
 command -v docker >/dev/null 2>&1 || { echo "docker is required"; exit 1; }
 command -v cargo  >/dev/null 2>&1 || { echo "cargo is required";  exit 1; }
-command -v pnpm   >/dev/null 2>&1 || { echo "pnpm is required";   exit 1; }
 
 # --- 1. .env ---
 if [[ ! -f .env ]]; then
@@ -35,6 +34,15 @@ fi
 echo "Building workspace (cargo build --workspace)..."
 cargo build --workspace
 
+# --- 3b. Dev sandbox image ---
+# The engineering agents run their shell tools inside this image. It bakes in
+# pnpm, which the stock node image lacks — without it the agents cannot
+# install dependencies and burn their whole iteration budget on `pnpm check`.
+if ! docker image inspect council-dev-sandbox:latest >/dev/null 2>&1; then
+  echo "Building dev sandbox image (council-dev-sandbox:latest)..."
+  docker build -t council-dev-sandbox:latest services/dev-sandbox
+fi
+
 # --- 4. Launch orchestrator in background (supervises agents/*.toml) ---
 echo "Starting orchestrator (logs: /tmp/council-orchestrator.log)..."
 RUST_LOG="${RUST_LOG:-info}" \
@@ -53,9 +61,8 @@ echo
 echo "Council running."
 echo "  Orchestrator:  http://${COUNCIL_BIND:-0.0.0.0:8080} (supervising agents/*.toml)"
 echo
-echo "Now starting SvelteKit UI in the foreground. Ctrl-C here to stop everything."
+echo "Now starting Council Desktop (Rune) in the foreground. Close the window or Ctrl-C to stop."
 echo
 
-# --- 5. UI in foreground ---
-cd "$REPO_ROOT/ui"
-pnpm dev
+# --- 5. Native desktop UI in foreground ---
+./target/debug/council-desktop
