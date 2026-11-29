@@ -46,7 +46,10 @@ impl PgStore {
     }
 
     /// Fetch a workflow run by its UUID.
-    pub async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StoreError> {
+    pub async fn get_workflow_run(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<WorkflowRunRecord>, StoreError> {
         let row = sqlx::query_as::<_, WorkflowRunRecord>(
             r#"
             SELECT
@@ -324,6 +327,34 @@ impl PgStore {
         Ok(row)
     }
 
+    /// Return a resolved interrupt to `pending` so the operator can decide again.
+    ///
+    /// Only reopens when the stored decision still equals `decision`, so a
+    /// caller can undo exactly its own resolution and never someone else's.
+    /// Returns `true` when a row was reopened.
+    pub async fn reopen_interrupt(
+        &self,
+        id: Uuid,
+        decision: &serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE human_interrupts
+            SET
+                status      = 'pending',
+                decision    = NULL,
+                resolved_at = NULL
+            WHERE id = $1 AND status = 'resolved' AND decision = $2
+            "#,
+        )
+        .bind(id)
+        .bind(decision)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Atomically mark a `pending` interrupt as `resolved` with `decision`.
     /// Returns `None` if the interrupt does not exist or was already resolved.
     pub async fn resolve_interrupt(
@@ -354,10 +385,7 @@ impl PgStore {
 
     /// Insert a new versioned artifact (`version = MAX(version) + 1`, starting at `1`)
     /// scoped by `(run_id, kind)`.
-    pub async fn create_artifact(
-        &self,
-        input: NewArtifact,
-    ) -> Result<ArtifactRecord, StoreError> {
+    pub async fn create_artifact(&self, input: NewArtifact) -> Result<ArtifactRecord, StoreError> {
         let id = input.id.unwrap_or_else(Uuid::new_v4);
         let row = sqlx::query_as::<_, ArtifactRecord>(
             r#"

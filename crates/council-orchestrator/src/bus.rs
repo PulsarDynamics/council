@@ -20,7 +20,8 @@ pub struct Bus {
 impl Bus {
     /// Connect to Redis and verify the connection with a PING.
     pub async fn connect(url: &str) -> Result<Self> {
-        let client = redis::Client::open(url).with_context(|| format!("invalid redis url: {url}"))?;
+        let client =
+            redis::Client::open(url).with_context(|| format!("invalid redis url: {url}"))?;
         let conn = ConnectionManager::new(client)
             .await
             .with_context(|| format!("failed to connect to redis at {url}"))?;
@@ -72,7 +73,10 @@ impl Bus {
             .subscribe(council_core::EVENTS_CHANNEL)
             .await
             .context("redis SUBSCRIBE")?;
-        warn!(channel = council_core::EVENTS_CHANNEL, "subscribed to redis");
+        warn!(
+            channel = council_core::EVENTS_CHANNEL,
+            "subscribed to redis"
+        );
 
         let stream = pubsub
             .into_on_message()

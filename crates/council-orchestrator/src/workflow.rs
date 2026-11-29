@@ -9,12 +9,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use council_core::{
     channels, ArtifactKind, BugfixTarget, CompanyState, EngineeringState, Event, EventEnvelope,
-    EventKind, InterruptKind, PrdStatus, QaEscalationAction, ResumeDecision, WorkflowCommand,
-    WorkflowStage, WorkflowStatus,
+    EventKind, InterruptKind, PrdStatus, QaEscalationAction, QaOutcome, ResumeDecision,
+    WorkflowCommand, WorkflowStage, WorkflowStatus,
 };
 use council_store::{
-    HumanInterruptRecord, NewHumanInterrupt, NewProject, NewWorkflowRun, PgStore, UpdateWorkflowRun,
-    WorkflowRunRecord,
+    HumanInterruptRecord, NewHumanInterrupt, NewProject, NewWorkflowRun, PgStore,
+    UpdateWorkflowRun, WorkflowRunRecord,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -247,11 +247,7 @@ impl WorkflowEngine {
             .await?;
 
         self.store
-            .append_checkpoint(
-                run.id,
-                WorkflowStage::MarketResearch.as_str(),
-                company_json,
-            )
+            .append_checkpoint(run.id, WorkflowStage::MarketResearch.as_str(), company_json)
             .await?;
 
         self.emit(
@@ -328,6 +324,17 @@ impl WorkflowEngine {
             .ok_or(WorkflowError::NotFound(run_id))?;
 
         if run.status != WorkflowStatus::Running.as_str() {
+            // A parallel branch can report after its sibling has already
+            // failed the run. The report still matters — the work is
+            // committed on its branch and the operator needs to see what it
+            // produced — so record it instead of discarding it. The run
+            // stays failed; its sibling failed.
+            if run.status == WorkflowStatus::Failed.as_str()
+                && is_engineering_worker(stage)
+                && is_parallel_engineering_stage(&run.current_stage)
+            {
+                return self.record_late_branch_report(&run, stage, &output).await;
+            }
             return Err(WorkflowError::InvalidTransition(format!(
                 "run {run_id} is in status {}, expected running",
                 run.status
@@ -369,8 +376,14 @@ impl WorkflowEngine {
                         engineering_state,
                     )
                     .await?;
-                self.emit_stage_changed(run.id, run.session_id, stage, next, company_state.retry_count)
-                    .await?;
+                self.emit_stage_changed(
+                    run.id,
+                    run.session_id,
+                    stage,
+                    next,
+                    company_state.retry_count,
+                )
+                .await?;
                 self.dispatch_stage(run.id, run.session_id, next, &company_state, None, None)
                     .await?;
                 Ok(updated)
@@ -425,8 +438,14 @@ impl WorkflowEngine {
                     })
                     .await?;
 
-                self.emit_stage_changed(run.id, run.session_id, stage, next, company_state.retry_count)
-                    .await?;
+                self.emit_stage_changed(
+                    run.id,
+                    run.session_id,
+                    stage,
+                    next,
+                    company_state.retry_count,
+                )
+                .await?;
                 self.emit(
                     channels::WORKFLOW,
                     run.session_id,
@@ -471,6 +490,22 @@ impl WorkflowEngine {
                     }
                 }
 
+                if let Some(plan) = non_empty_str(&output, "implementation_plan") {
+                    company_state.implementation_plan = plan;
+                } else if company_state.implementation_plan.is_empty()
+                    && company_state.qa_outcome.is_some_and(|o| !o.is_pass())
+                {
+                    // A QA-driven pass: the plan was written as an artifact
+                    // even if the agent left it out of its report.
+                    if let Some(artifact) = self
+                        .store
+                        .get_latest_artifact(run_id, ArtifactKind::ImplementationPlan.as_str())
+                        .await?
+                    {
+                        company_state.implementation_plan = artifact.content_md;
+                    }
+                }
+
                 let bugfix_target = output
                     .get("bugfix_target")
                     .and_then(|v| v.as_str())
@@ -478,8 +513,14 @@ impl WorkflowEngine {
                     .unwrap_or(BugfixTarget::Both);
                 eng.bugfix_target = bugfix_target;
 
-                let need_be = matches!(bugfix_target, BugfixTarget::Both | BugfixTarget::BackendOnly);
-                let need_fe = matches!(bugfix_target, BugfixTarget::Both | BugfixTarget::FrontendOnly);
+                let need_be = matches!(
+                    bugfix_target,
+                    BugfixTarget::Both | BugfixTarget::BackendOnly
+                );
+                let need_fe = matches!(
+                    bugfix_target,
+                    BugfixTarget::Both | BugfixTarget::FrontendOnly
+                );
                 eng.backend_done = !need_be;
                 eng.frontend_done = !need_fe;
                 eng.backend_summary = None;
@@ -496,7 +537,12 @@ impl WorkflowEngine {
                     if let Some(ref repo) = has_git_integration {
                         let wt = self
                             .worktrees
-                            .prepare_worker_worktree(Path::new(repo), &eng.repo_branch, run.id, "be")
+                            .prepare_worker_worktree(
+                                Path::new(repo),
+                                &eng.repo_branch,
+                                run.id,
+                                "be",
+                            )
                             .await?;
                         eng.backend_branch = Some(wt.branch);
                         eng.backend_worktree = Some(wt.path.to_string_lossy().into_owned());
@@ -513,7 +559,12 @@ impl WorkflowEngine {
                     if let Some(ref repo) = has_git_integration {
                         let wt = self
                             .worktrees
-                            .prepare_worker_worktree(Path::new(repo), &eng.repo_branch, run.id, "fe")
+                            .prepare_worker_worktree(
+                                Path::new(repo),
+                                &eng.repo_branch,
+                                run.id,
+                                "fe",
+                            )
                             .await?;
                         eng.frontend_branch = Some(wt.branch);
                         eng.frontend_worktree = Some(wt.path.to_string_lossy().into_owned());
@@ -584,14 +635,8 @@ impl WorkflowEngine {
             }
             WorkflowStage::BackendDev | WorkflowStage::FrontendDev => {
                 let eng = parse_engineering_state(engineering_state.as_ref(), &company_state)?;
-                self.complete_engineering_worker(
-                    &run,
-                    stage,
-                    &output,
-                    &mut company_state,
-                    eng,
-                )
-                .await
+                self.complete_engineering_worker(&run, stage, &output, &mut company_state, eng)
+                    .await
             }
             WorkflowStage::Integrator => {
                 let mut eng = parse_engineering_state(engineering_state.as_ref(), &company_state)?;
@@ -602,7 +647,8 @@ impl WorkflowEngine {
                 company_state.qa_error_trace = None;
                 eng.qa_error_trace = None;
 
-                if let (Some(ref repo), Some(_)) = (&company_state.repo_path, &eng.integration_worktree)
+                if let (Some(ref repo), Some(_)) =
+                    (&company_state.repo_path, &eng.integration_worktree)
                 {
                     if let Err(e) = self
                         .worktrees
@@ -626,8 +672,14 @@ impl WorkflowEngine {
                         Some(eng_json),
                     )
                     .await?;
-                self.emit_stage_changed(run.id, run.session_id, stage, next, company_state.retry_count)
-                    .await?;
+                self.emit_stage_changed(
+                    run.id,
+                    run.session_id,
+                    stage,
+                    next,
+                    company_state.retry_count,
+                )
+                .await?;
                 self.dispatch_stage(
                     run.id,
                     run.session_id,
@@ -640,14 +692,16 @@ impl WorkflowEngine {
                 Ok(updated)
             }
             WorkflowStage::QaRunner => {
-                let passed = output
-                    .get("passed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let outcome = QaOutcome::from_report(
+                    output.get("passed").and_then(|v| v.as_bool()),
+                    output.get("outcome").and_then(|v| v.as_str()),
+                );
+                company_state.qa_outcome = Some(outcome);
 
-                if passed {
+                if outcome.is_pass() {
                     company_state.qa_passed = true;
                     company_state.qa_error_trace = None;
+                    company_state.qa_test_gaps.clear();
                     let summary = non_empty_str(&output, "summary")
                         .unwrap_or_else(|| format!("Workflow {} passed QA verification", run.id));
 
@@ -688,10 +742,12 @@ impl WorkflowEngine {
                 } else {
                     company_state.qa_passed = false;
                     company_state.retry_count = company_state.retry_count.saturating_add(1);
-                    let trace = non_empty_str(&output, "error_trace")
-                        .or_else(|| non_empty_str(&output, "summary"))
-                        .unwrap_or_else(|| "QA checks failed".to_string());
+                    let trace = qa_failure_trace(outcome, &output);
                     company_state.qa_error_trace = Some(trace.clone());
+                    company_state.qa_test_gaps = qa_test_gaps(&output);
+                    // The planner writes a fresh plan against this report; the
+                    // previous one answered a different failure.
+                    company_state.implementation_plan.clear();
 
                     let existing_eng = engineering_state
                         .as_ref()
@@ -702,6 +758,20 @@ impl WorkflowEngine {
                         });
 
                     if company_state.retry_count < company_state.max_retries {
+                        self.emit(
+                            channels::WORKFLOW,
+                            run.session_id,
+                            EventKind::System {
+                                message: format!(
+                                    "QA reported {} (attempt {}/{}); the architect will plan the \
+                                     fixes and the tests to add",
+                                    outcome.as_str(),
+                                    company_state.retry_count,
+                                    company_state.max_retries
+                                ),
+                            },
+                        )
+                        .await?;
                         self.enter_architect_stage(
                             &run,
                             WorkflowStage::QaRunner,
@@ -730,6 +800,8 @@ impl WorkflowEngine {
                             "retry_count": company_state.retry_count,
                             "max_retries": company_state.max_retries,
                             "qa_error_trace": trace,
+                            "qa_outcome": outcome.as_str(),
+                            "qa_test_gaps": company_state.qa_test_gaps,
                             "changed_files": company_state.changed_files,
                         });
                         let interrupt = self
@@ -773,12 +845,25 @@ impl WorkflowEngine {
     }
 
     /// Mark an active workflow stage as failed and halt further automated transitions.
+    ///
+    /// The QA stage is the exception. A QA agent that could not finish — it
+    /// crashed, ran out of budget, or had no way to run the checks — still has
+    /// a verdict to give: verification did not succeed. Failing the run would
+    /// throw the whole build away over a verification problem, so the failure
+    /// is turned into an `incomplete` QA report and goes through the same
+    /// planning loop as failing tests. The loop stays bounded by `max_retries`.
     pub async fn fail_stage(
         &self,
         run_id: Uuid,
         stage: WorkflowStage,
         error: String,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
+        if stage == WorkflowStage::QaRunner {
+            return self
+                .complete_stage(run_id, stage, incomplete_qa_report(&error))
+                .await;
+        }
+
         let lock = self.lock_run(run_id).await;
         let _guard = lock.lock().await;
 
@@ -789,6 +874,27 @@ impl WorkflowEngine {
             .ok_or(WorkflowError::NotFound(run_id))?;
 
         if run.status != WorkflowStatus::Running.as_str() {
+            // The sibling branch of a parallel fan-out can also give up
+            // after the run has already failed. The run is failed either
+            // way; the second failure only adds information, so record it
+            // instead of rejecting it.
+            if run.status == WorkflowStatus::Failed.as_str()
+                && is_engineering_worker(stage)
+                && is_parallel_engineering_stage(&run.current_stage)
+            {
+                self.emit(
+                    channels::WORKFLOW,
+                    run.session_id,
+                    EventKind::System {
+                        message: format!(
+                            "[{}] also failed after the run had failed: {error}",
+                            stage.as_str()
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(run);
+            }
             return Err(WorkflowError::InvalidTransition(format!(
                 "run {run_id} is in status {}, cannot fail stage {}",
                 run.status,
@@ -831,6 +937,100 @@ impl WorkflowEngine {
                 source: format!("workflow:{}", stage.as_str()),
                 message: error,
             },
+        )
+        .await?;
+
+        Ok(updated)
+    }
+
+    /// Re-open a failed run and re-dispatch the work that is still missing.
+    ///
+    /// A stage agent fails, and the run sits `failed` with the branch's
+    /// report discarded. Retrying puts the run back on its feet at the
+    /// stage it died on and re-dispatches every branch that has not
+    /// reported yet — the agents pick up from their worktrees, so the work
+    /// they already did is not thrown away.
+    ///
+    /// This is an operator action: it is never triggered automatically,
+    /// because the usual reason to retry is a judgement call.
+    pub async fn retry_run(&self, run_id: Uuid) -> Result<WorkflowRunRecord, WorkflowError> {
+        let lock = self.lock_run(run_id).await;
+        let _guard = lock.lock().await;
+
+        let run = self
+            .store
+            .get_workflow_run(run_id)
+            .await?
+            .ok_or(WorkflowError::NotFound(run_id))?;
+
+        if run.status != WorkflowStatus::Failed.as_str() {
+            return Err(WorkflowError::InvalidTransition(format!(
+                "run {run_id} is in status {}, only a failed run can be retried",
+                run.status
+            )));
+        }
+
+        let mut company_state: CompanyState = serde_json::from_value(run.company_state.clone())?;
+        let mut eng = parse_engineering_state(run.engineering_state.as_ref(), &company_state)?;
+
+        // The stage that failed is where the run stopped. For the parallel
+        // engineering stage that is the branch that gave up; the run goes
+        // back to the parallel stage and that branch owes a report again.
+        let failed = WorkflowStage::parse(&run.current_stage);
+        let target = match failed {
+            Some(WorkflowStage::BackendDev) => {
+                eng.backend_done = false;
+                eng.backend_summary = None;
+                WorkflowStage::ArchitectAndCode
+            }
+            Some(WorkflowStage::FrontendDev) => {
+                eng.frontend_done = false;
+                eng.frontend_summary = None;
+                WorkflowStage::ArchitectAndCode
+            }
+            Some(other) => other,
+            None => {
+                return Err(WorkflowError::InvalidTransition(format!(
+                    "run {run_id} stopped at an unknown stage {}",
+                    run.current_stage
+                )));
+            }
+        };
+
+        // A retried branch must not inherit the previous attempt's verdict.
+        eng.qa_error_trace = None;
+        company_state.qa_error_trace = None;
+
+        let eng_json = serde_json::to_value(&eng)?;
+        let updated = self
+            .persist_transition(
+                &run,
+                target,
+                WorkflowStatus::Running,
+                &company_state,
+                Some(eng_json),
+            )
+            .await?;
+
+        self.emit(
+            channels::WORKFLOW,
+            run.session_id,
+            EventKind::System {
+                message: format!(
+                    "run retried at stage {}; re-dispatching the work that has not reported",
+                    target.as_str()
+                ),
+            },
+        )
+        .await?;
+
+        self.dispatch_active_stage(
+            run.id,
+            run.session_id,
+            target,
+            &company_state,
+            Some(&eng),
+            None,
         )
         .await?;
 
@@ -963,92 +1163,30 @@ impl WorkflowEngine {
         let engineering_state = run.engineering_state.clone();
         let existing_eng = parse_optional_engineering_state(engineering_state.as_ref())?;
 
-        match (intr_kind, &decision) {
-            (InterruptKind::PrdReview, ResumeDecision::PrdReview { approved, feedback }) => {
-                let decision_json = serde_json::to_value(&decision)?;
-                self.resolve_or_conflict(run_id, interrupt.id, decision_json.clone())
-                    .await?;
-                self.emit(
-                    channels::WORKFLOW,
-                    run.session_id,
-                    EventKind::InterruptResolved {
-                        interrupt_id: interrupt.id,
-                        run_id,
-                        kind: InterruptKind::PrdReview,
-                        decision: decision_json,
-                    },
-                )
-                .await?;
-
-                if *approved {
-                    company_state.prd_status = PrdStatus::Approved;
-                    company_state.human_feedback = feedback.clone();
-                    self.enter_architect_stage(
-                        &run,
-                        current_stage,
-                        &mut company_state,
-                        existing_eng,
-                    )
-                    .await
-                } else {
-                    company_state.prd_status = PrdStatus::Rejected;
-                    company_state.human_feedback = Some(
-                        feedback
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Please revise the PRD based on operator feedback.")
-                            .to_string(),
-                    );
-                    let next = WorkflowStage::PrdPlanner;
-                    let updated = self
-                        .persist_transition(
-                            &run,
-                            next,
-                            WorkflowStatus::Running,
-                            &company_state,
-                            engineering_state,
-                        )
+        let interrupt_id = interrupt.id;
+        // An async block so `?` and `return` inside the arms end up in `outcome`
+        // instead of skipping the interrupt recovery below.
+        let outcome = async {
+            match (intr_kind, &decision) {
+                (InterruptKind::PrdReview, ResumeDecision::PrdReview { approved, feedback }) => {
+                    let decision_json = serde_json::to_value(&decision)?;
+                    self.resolve_or_conflict(run_id, interrupt.id, decision_json.clone())
                         .await?;
-                    self.emit_stage_changed(
-                        run.id,
+                    self.emit(
+                        channels::WORKFLOW,
                         run.session_id,
-                        current_stage,
-                        next,
-                        company_state.retry_count,
+                        EventKind::InterruptResolved {
+                            interrupt_id: interrupt.id,
+                            run_id,
+                            kind: InterruptKind::PrdReview,
+                            decision: decision_json,
+                        },
                     )
                     .await?;
-                    self.dispatch_stage(run.id, run.session_id, next, &company_state, None, None)
-                        .await?;
-                    Ok(updated)
-                }
-            }
-            (InterruptKind::QaEscalation, ResumeDecision::QaEscalation { action, guidance }) => {
-                let decision_json = serde_json::to_value(&decision)?;
-                self.resolve_or_conflict(run_id, interrupt.id, decision_json.clone())
-                    .await?;
-                self.emit(
-                    channels::WORKFLOW,
-                    run.session_id,
-                    EventKind::InterruptResolved {
-                        interrupt_id: interrupt.id,
-                        run_id,
-                        kind: InterruptKind::QaEscalation,
-                        decision: decision_json,
-                    },
-                )
-                .await?;
 
-                match action {
-                    QaEscalationAction::Retry => {
-                        company_state.retry_count = 0;
-                        if let Some(g) = guidance
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            company_state.qa_error_trace = Some(g.to_string());
-                        }
+                    if *approved {
+                        company_state.prd_status = PrdStatus::Approved;
+                        company_state.human_feedback = feedback.clone();
                         self.enter_architect_stage(
                             &run,
                             current_stage,
@@ -1056,14 +1194,22 @@ impl WorkflowEngine {
                             existing_eng,
                         )
                         .await
-                    }
-                    QaEscalationAction::Abort => {
-                        let next = WorkflowStage::Aborted;
+                    } else {
+                        company_state.prd_status = PrdStatus::Rejected;
+                        company_state.human_feedback = Some(
+                            feedback
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Please revise the PRD based on operator feedback.")
+                                .to_string(),
+                        );
+                        let next = WorkflowStage::PrdPlanner;
                         let updated = self
                             .persist_transition(
                                 &run,
                                 next,
-                                WorkflowStatus::Aborted,
+                                WorkflowStatus::Running,
                                 &company_state,
                                 engineering_state,
                             )
@@ -1076,77 +1222,193 @@ impl WorkflowEngine {
                             company_state.retry_count,
                         )
                         .await?;
-                        self.emit(
-                            channels::BROADCAST,
+                        self.dispatch_stage(
+                            run.id,
                             run.session_id,
-                            EventKind::SessionCancelled {
-                                reason: guidance
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("aborted by operator at qa_escalation")
-                                    .to_string(),
-                            },
+                            next,
+                            &company_state,
+                            None,
+                            None,
                         )
                         .await?;
                         Ok(updated)
                     }
                 }
-            }
-            (InterruptKind::AskUser, ResumeDecision::AskUser { answer }) => {
-                let trimmed = answer.trim();
-                if trimmed.is_empty() {
-                    return Err(WorkflowError::InvalidInput(
-                        "answer must not be empty".into(),
-                    ));
-                }
-                let decision_json = serde_json::to_value(&decision)?;
-                self.resolve_or_conflict(run_id, interrupt.id, decision_json.clone())
-                    .await?;
-                self.emit(
-                    channels::WORKFLOW,
-                    run.session_id,
-                    EventKind::InterruptResolved {
-                        interrupt_id: interrupt.id,
-                        run_id,
-                        kind: InterruptKind::AskUser,
-                        decision: decision_json,
-                    },
-                )
-                .await?;
-                self.emit(
-                    channels::BROADCAST,
-                    run.session_id,
-                    EventKind::UserMessage {
-                        content: format!("[human_answer] {trimmed}"),
-                    },
-                )
-                .await?;
-
-                let updated = self
-                    .persist_transition(
-                        &run,
-                        current_stage,
-                        WorkflowStatus::Running,
-                        &company_state,
-                        engineering_state,
+                (
+                    InterruptKind::QaEscalation,
+                    ResumeDecision::QaEscalation { action, guidance },
+                ) => {
+                    let decision_json = serde_json::to_value(&decision)?;
+                    self.resolve_or_conflict(run_id, interrupt.id, decision_json.clone())
+                        .await?;
+                    self.emit(
+                        channels::WORKFLOW,
+                        run.session_id,
+                        EventKind::InterruptResolved {
+                            interrupt_id: interrupt.id,
+                            run_id,
+                            kind: InterruptKind::QaEscalation,
+                            decision: decision_json,
+                        },
                     )
                     .await?;
-                self.dispatch_active_stage(
-                    run.id,
-                    run.session_id,
-                    current_stage,
-                    &company_state,
-                    existing_eng.as_ref(),
-                    Some(("human_answer", serde_json::json!(trimmed))),
-                )
-                .await?;
-                Ok(updated)
+
+                    match action {
+                        QaEscalationAction::Retry => {
+                            company_state.retry_count = 0;
+                            if let Some(g) =
+                                guidance.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                company_state.qa_error_trace = Some(g.to_string());
+                            }
+                            self.enter_architect_stage(
+                                &run,
+                                current_stage,
+                                &mut company_state,
+                                existing_eng,
+                            )
+                            .await
+                        }
+                        QaEscalationAction::Abort => {
+                            let next = WorkflowStage::Aborted;
+                            let updated = self
+                                .persist_transition(
+                                    &run,
+                                    next,
+                                    WorkflowStatus::Aborted,
+                                    &company_state,
+                                    engineering_state,
+                                )
+                                .await?;
+                            self.emit_stage_changed(
+                                run.id,
+                                run.session_id,
+                                current_stage,
+                                next,
+                                company_state.retry_count,
+                            )
+                            .await?;
+                            self.emit(
+                                channels::BROADCAST,
+                                run.session_id,
+                                EventKind::SessionCancelled {
+                                    reason: guidance
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("aborted by operator at qa_escalation")
+                                        .to_string(),
+                                },
+                            )
+                            .await?;
+                            Ok(updated)
+                        }
+                    }
+                }
+                (InterruptKind::AskUser, ResumeDecision::AskUser { answer }) => {
+                    let trimmed = answer.trim();
+                    if trimmed.is_empty() {
+                        return Err(WorkflowError::InvalidInput(
+                            "answer must not be empty".into(),
+                        ));
+                    }
+                    let decision_json = serde_json::to_value(&decision)?;
+                    self.resolve_or_conflict(run_id, interrupt.id, decision_json.clone())
+                        .await?;
+                    self.emit(
+                        channels::WORKFLOW,
+                        run.session_id,
+                        EventKind::InterruptResolved {
+                            interrupt_id: interrupt.id,
+                            run_id,
+                            kind: InterruptKind::AskUser,
+                            decision: decision_json,
+                        },
+                    )
+                    .await?;
+                    self.emit(
+                        channels::BROADCAST,
+                        run.session_id,
+                        EventKind::UserMessage {
+                            content: format!("[human_answer] {trimmed}"),
+                        },
+                    )
+                    .await?;
+
+                    let updated = self
+                        .persist_transition(
+                            &run,
+                            current_stage,
+                            WorkflowStatus::Running,
+                            &company_state,
+                            engineering_state,
+                        )
+                        .await?;
+                    self.dispatch_active_stage(
+                        run.id,
+                        run.session_id,
+                        current_stage,
+                        &company_state,
+                        existing_eng.as_ref(),
+                        Some(("human_answer", serde_json::json!(trimmed))),
+                    )
+                    .await?;
+                    Ok(updated)
+                }
+                _ => Err(WorkflowError::InterruptMismatch {
+                    expected: interrupt.kind,
+                    got: decision_kind_name(&decision).into(),
+                }),
             }
-            _ => Err(WorkflowError::InterruptMismatch {
-                expected: interrupt.kind,
-                got: decision_kind_name(&decision).into(),
-            }),
+        }
+        .await;
+
+        if outcome.is_err() {
+            self.reopen_after_failed_resume(run_id, interrupt_id, &decision)
+                .await;
+        }
+        outcome
+    }
+
+    /// Undo this call's interrupt resolution when the transition that followed it
+    /// failed, so the operator can retry instead of finding a run parked on
+    /// `waiting_human` with nothing left to resolve.
+    ///
+    /// Skipped once the run has left `waiting_human`: the transition was then
+    /// already persisted and the resolution is part of real history.
+    async fn reopen_after_failed_resume(
+        &self,
+        run_id: Uuid,
+        interrupt_id: Uuid,
+        decision: &ResumeDecision,
+    ) {
+        let still_parked = matches!(
+            self.store.get_workflow_run(run_id).await,
+            Ok(Some(r)) if r.status == WorkflowStatus::WaitingHuman.as_str()
+        );
+        if !still_parked {
+            return;
+        }
+        let Ok(decision_json) = serde_json::to_value(decision) else {
+            return;
+        };
+        match self
+            .store
+            .reopen_interrupt(interrupt_id, &decision_json)
+            .await
+        {
+            Ok(true) => warn!(
+                run_id = %run_id,
+                interrupt_id = %interrupt_id,
+                "resume failed after resolving the interrupt; reopened it for retry"
+            ),
+            Ok(false) => {}
+            Err(e) => warn!(
+                run_id = %run_id,
+                interrupt_id = %interrupt_id,
+                error = %e,
+                "failed to reopen interrupt after failed resume"
+            ),
         }
     }
 
@@ -1274,6 +1536,64 @@ impl WorkflowEngine {
             company_state,
             Some(&eng),
             None,
+        )
+        .await?;
+        Ok(updated)
+    }
+
+    /// Record a branch report that arrived after the run had already failed.
+    ///
+    /// The run stays failed — its sibling failed — but the report is not
+    /// thrown away: the branch's summary and changed files are part of what
+    /// the operator needs to see to decide what happens next.
+    async fn record_late_branch_report(
+        &self,
+        run: &WorkflowRunRecord,
+        stage: WorkflowStage,
+        output: &serde_json::Value,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        let mut company_state: CompanyState = serde_json::from_value(run.company_state.clone())?;
+        let mut eng = parse_engineering_state(run.engineering_state.as_ref(), &company_state)?;
+        let summary = non_empty_str(output, "summary");
+        match stage {
+            WorkflowStage::BackendDev => {
+                eng.backend_done = true;
+                eng.backend_summary = summary;
+            }
+            WorkflowStage::FrontendDev => {
+                eng.frontend_done = true;
+                eng.frontend_summary = summary;
+            }
+            _ => {
+                return Err(WorkflowError::InvalidTransition(format!(
+                    "expected backend_dev or frontend_dev, got {}",
+                    stage.as_str()
+                )));
+            }
+        }
+        if let Some(files) = extract_string_list(output, "changed_files") {
+            company_state.append_changed_files(files.clone());
+            eng.append_changed_files(files);
+        }
+        let eng_json = serde_json::to_value(&eng)?;
+        let updated = self
+            .persist_transition(
+                run,
+                stage,
+                WorkflowStatus::Failed,
+                &company_state,
+                Some(eng_json),
+            )
+            .await?;
+        self.emit(
+            channels::WORKFLOW,
+            run.session_id,
+            EventKind::System {
+                message: format!(
+                    "[{}] reported after the run had failed; the report was recorded",
+                    stage.as_str()
+                ),
+            },
         )
         .await?;
         Ok(updated)
@@ -1575,6 +1895,27 @@ fn is_stage_active(current_stage: &str, candidate: WorkflowStage) -> bool {
     }
 }
 
+/// The two branches that run in parallel inside `architect_and_code`.
+fn is_engineering_worker(stage: WorkflowStage) -> bool {
+    matches!(
+        stage,
+        WorkflowStage::BackendDev | WorkflowStage::FrontendDev
+    )
+}
+
+/// Is the run inside the parallel engineering fan-out?
+///
+/// A run that failed inside the fan-out sits on the branch that gave up
+/// (`backend_dev` / `frontend_dev`), not on `architect_and_code` — so
+/// this is what tells the engine that the sibling branch is still part of
+/// the same fan-out.
+fn is_parallel_engineering_stage(current_stage: &str) -> bool {
+    matches!(
+        current_stage,
+        "architect_and_code" | "backend_dev" | "frontend_dev"
+    )
+}
+
 fn short_run_id(run_id: Uuid) -> String {
     let hex = run_id.simple().to_string();
     hex[..8].to_string()
@@ -1589,7 +1930,7 @@ fn extract_string_list(obj: &serde_json::Value, key: &str) -> Option<Vec<String>
     )
 }
 
-fn parse_optional_engineering_state(
+pub(crate) fn parse_optional_engineering_state(
     raw: Option<&serde_json::Value>,
 ) -> Result<Option<EngineeringState>, WorkflowError> {
     match raw {
@@ -1625,6 +1966,45 @@ fn workspace_root_for_stage(stage: WorkflowStage, eng: &EngineeringState) -> Opt
         WorkflowStage::FrontendDev => eng.frontend_worktree.as_deref(),
         _ => None,
     }
+}
+
+/// The QA report an unfinished QA stage stands in for.
+///
+/// Shaped like the report the QA agent sends, so the engine has one path for
+/// every non-passing verification.
+fn incomplete_qa_report(error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "passed": false,
+        "outcome": QaOutcome::Incomplete.as_str(),
+        "error_trace": format!("QA could not finish verification: {error}"),
+    })
+}
+
+/// The failure text the planner works from. A report without any detail still
+/// has to say *why* the run is going back to planning.
+fn qa_failure_trace(outcome: QaOutcome, report: &serde_json::Value) -> String {
+    non_empty_str(report, "error_trace")
+        .or_else(|| non_empty_str(report, "summary"))
+        .unwrap_or_else(|| {
+            match outcome {
+                QaOutcome::NoTests => "QA found no usable tests for this change",
+                QaOutcome::Incomplete => "QA could not finish verification",
+                QaOutcome::Passed | QaOutcome::Failed => "QA checks failed",
+            }
+            .to_string()
+        })
+}
+
+/// Tests QA reported as missing or too thin.
+fn qa_test_gaps(report: &serde_json::Value) -> Vec<String> {
+    let mut gaps: Vec<String> = Vec::new();
+    for gap in extract_string_list(report, "missing_tests").unwrap_or_default() {
+        let gap = gap.trim();
+        if !gap.is_empty() && !gaps.iter().any(|g| g == gap) {
+            gaps.push(gap.to_string());
+        }
+    }
+    gaps
 }
 
 fn non_empty_str(obj: &serde_json::Value, key: &str) -> Option<String> {
@@ -1694,10 +2074,25 @@ fn build_stage_input(
         map.insert("api_contract".into(), serde_json::json!(state.api_contract));
     }
     if !state.changed_files.is_empty() {
-        map.insert("changed_files".into(), serde_json::json!(state.changed_files));
+        map.insert(
+            "changed_files".into(),
+            serde_json::json!(state.changed_files),
+        );
     }
     if let Some(trace) = &state.qa_error_trace {
         map.insert("qa_error_trace".into(), serde_json::json!(trace));
+    }
+    if let Some(outcome) = state.qa_outcome.filter(|o| !o.is_pass()) {
+        map.insert("qa_outcome".into(), serde_json::json!(outcome.as_str()));
+    }
+    if !state.qa_test_gaps.is_empty() {
+        map.insert("qa_test_gaps".into(), serde_json::json!(state.qa_test_gaps));
+    }
+    if !state.implementation_plan.is_empty() {
+        map.insert(
+            "implementation_plan".into(),
+            serde_json::json!(state.implementation_plan),
+        );
     }
     if let Some(repo_path) = &state.repo_path {
         map.insert("repo_path".into(), serde_json::json!(repo_path));
@@ -1710,7 +2105,10 @@ fn build_stage_input(
         if let Some(ws) = workspace_root_for_stage(stage, e) {
             map.insert("workspace_root".into(), serde_json::json!(ws));
         }
-        map.insert("integration_branch".into(), serde_json::json!(e.repo_branch));
+        map.insert(
+            "integration_branch".into(),
+            serde_json::json!(e.repo_branch),
+        );
         if let Some(wt) = &e.integration_worktree {
             map.insert("integration_worktree".into(), serde_json::json!(wt));
         }
@@ -1742,4 +2140,97 @@ fn build_stage_input(
         map.insert(k.to_string(), v);
     }
     serde_json::Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state() -> CompanyState {
+        CompanyState::new(Uuid::new_v4(), "idea", "collection", None, "main", 3)
+    }
+
+    #[test]
+    fn an_unfinished_qa_stage_stands_in_as_an_incomplete_non_pass() {
+        let report = incomplete_qa_report("agent qa_runner hit MAX_ITERATIONS=400");
+        let outcome = QaOutcome::from_report(
+            report.get("passed").and_then(|v| v.as_bool()),
+            report.get("outcome").and_then(|v| v.as_str()),
+        );
+        assert_eq!(outcome, QaOutcome::Incomplete);
+        assert!(!outcome.is_pass());
+
+        // The planner has to be told what went wrong, not just that it did.
+        let trace = qa_failure_trace(outcome, &report);
+        assert!(trace.contains("MAX_ITERATIONS=400"), "{trace}");
+    }
+
+    #[test]
+    fn a_report_without_detail_still_explains_the_replan() {
+        let bare = json!({ "passed": false });
+        assert_eq!(
+            qa_failure_trace(QaOutcome::Failed, &bare),
+            "QA checks failed"
+        );
+        assert!(qa_failure_trace(QaOutcome::NoTests, &bare).contains("no usable tests"));
+        assert!(qa_failure_trace(QaOutcome::Incomplete, &bare).contains("could not finish"));
+
+        // A concrete trace beats the summary, and the summary beats the default.
+        let both = json!({ "error_trace": "panic at main.rs:3", "summary": "build broke" });
+        assert_eq!(
+            qa_failure_trace(QaOutcome::Failed, &both),
+            "panic at main.rs:3"
+        );
+        let summary_only = json!({ "summary": "no test runner configured" });
+        assert_eq!(
+            qa_failure_trace(QaOutcome::NoTests, &summary_only),
+            "no test runner configured"
+        );
+    }
+
+    #[test]
+    fn test_gaps_are_trimmed_and_deduplicated() {
+        let report = json!({
+            "missing_tests": ["  api: empty filter ", "api: empty filter", "", "ui: export"]
+        });
+        assert_eq!(
+            qa_test_gaps(&report),
+            vec!["api: empty filter".to_string(), "ui: export".to_string()]
+        );
+        assert!(qa_test_gaps(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn the_plan_and_qa_findings_reach_the_agents_that_need_them() {
+        let mut s = state();
+        s.qa_outcome = Some(QaOutcome::NoTests);
+        s.qa_error_trace = Some("no test runner configured".into());
+        s.qa_test_gaps = vec!["api: empty filter".into()];
+        s.implementation_plan = "1. add vitest\n2. cover the empty filter".into();
+
+        for stage in [WorkflowStage::Architect, WorkflowStage::BackendDev] {
+            let input = build_stage_input(stage, &s, None, None);
+            assert_eq!(input["qa_outcome"], "no_tests");
+            assert_eq!(input["qa_test_gaps"][0], "api: empty filter");
+            assert_eq!(
+                input["implementation_plan"],
+                "1. add vitest\n2. cover the empty filter"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_state_sends_no_qa_or_plan_fields() {
+        let input = build_stage_input(WorkflowStage::Architect, &state(), None, None);
+        for key in ["qa_outcome", "qa_test_gaps", "implementation_plan"] {
+            assert!(input.get(key).is_none(), "{key} leaked into a fresh run");
+        }
+
+        // A pass is not a finding: a later stage must not see one.
+        let mut passed = state();
+        passed.qa_outcome = Some(QaOutcome::Passed);
+        let input = build_stage_input(WorkflowStage::Integrator, &passed, None, None);
+        assert!(input.get("qa_outcome").is_none());
+    }
 }

@@ -79,6 +79,25 @@ fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
     (dir, repo)
 }
 
+/// Remove the workflow rows a test created.
+///
+/// The e2e suite drives real workflows against the real Postgres, so
+/// without this every `cargo test` leaves failed runs behind in the
+/// console — and the startup recovery may re-dispatch them, spending agent
+/// time on a test fixture.
+async fn cleanup_runs(store: &PgStore, run_ids: &[Uuid]) {
+    for id in run_ids {
+        for sql in [
+            "DELETE FROM artifacts WHERE run_id = $1",
+            "DELETE FROM human_interrupts WHERE run_id = $1",
+            "DELETE FROM workflow_checkpoints WHERE run_id = $1",
+            "DELETE FROM workflow_runs WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(store.pool()).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn workflow_hitl_crash_recovery_and_bounded_qa_retry() {
     let url = database_url();
@@ -112,9 +131,9 @@ async fn workflow_hitl_crash_recovery_and_bounded_qa_retry() {
     assert_eq!(run.status, "running");
 
     let start_events = pub1.drain();
-    assert!(start_events
-        .iter()
-        .any(|e| matches!(e.event.kind, EventKind::WorkflowStarted { run_id, .. } if run_id == run.id)));
+    assert!(start_events.iter().any(
+        |e| matches!(e.event.kind, EventKind::WorkflowStarted { run_id, .. } if run_id == run.id)
+    ));
     assert!(start_events.iter().any(|e| {
         e.channel == channels::STAGE_MARKET_RESEARCH
             && matches!(
@@ -177,10 +196,30 @@ async fn workflow_hitl_crash_recovery_and_bounded_qa_retry() {
     drop(engine1);
     let pub2 = Arc::new(RecordingPublisher::default());
     let engine2 = WorkflowEngine::with_worktrees(store.clone(), pub2.clone(), worktrees.clone());
-    let recovery = engine2.recover_on_startup().await.expect("recover_on_startup");
+    let recovery = engine2
+        .recover_on_startup()
+        .await
+        .expect("recover_on_startup");
     assert!(recovery.waiting_human_runs.contains(&run.id));
     // Recovery must not fabricate duplicate InterruptRequested events for waiting runs.
-    assert!(pub2.snapshot().is_empty());
+    // Scoped to this run: the DB is shared, and recovery legitimately re-dispatches
+    // other runs that are still `running`.
+    let run_id_str = run.id.to_string();
+    let own_events: Vec<_> = pub2
+        .snapshot()
+        .into_iter()
+        .filter(|e| {
+            serde_json::to_value(&e.event.kind)
+                .ok()
+                .and_then(|v| v.get("run_id").and_then(|r| r.as_str().map(str::to_owned)))
+                .as_deref()
+                == Some(run_id_str.as_str())
+        })
+        .collect();
+    assert!(
+        own_events.is_empty(),
+        "recovery published events for a waiting run"
+    );
 
     // Step 3: Reject PRD with human feedback -> routes back to prd_planner.
     let rejected = engine2
@@ -296,10 +335,24 @@ async fn workflow_hitl_crash_recovery_and_bounded_qa_retry() {
     // Commit isolated backend & frontend files in their respective worktrees; main repo untouched.
     std::fs::write(be_wt.join("api.rs"), "pub fn audit() {}\n").unwrap();
     git_sync(&["-C", be_wt.to_str().unwrap(), "add", "api.rs"]);
-    git_sync(&["-C", be_wt.to_str().unwrap(), "commit", "-q", "-m", "add api"]);
+    git_sync(&[
+        "-C",
+        be_wt.to_str().unwrap(),
+        "commit",
+        "-q",
+        "-m",
+        "add api",
+    ]);
     std::fs::write(fe_wt.join("App.svelte"), "<h1>Audit</h1>\n").unwrap();
     git_sync(&["-C", fe_wt.to_str().unwrap(), "add", "App.svelte"]);
-    git_sync(&["-C", fe_wt.to_str().unwrap(), "commit", "-q", "-m", "add ui"]);
+    git_sync(&[
+        "-C",
+        fe_wt.to_str().unwrap(),
+        "commit",
+        "-q",
+        "-m",
+        "add ui",
+    ]);
     assert!(!repo.join("api.rs").exists());
     assert!(!repo.join("App.svelte").exists());
 
@@ -506,7 +559,10 @@ async fn workflow_hitl_crash_recovery_and_bounded_qa_retry() {
     drop(engine2);
     let pub3 = Arc::new(RecordingPublisher::default());
     let engine3 = WorkflowEngine::with_worktrees(store.clone(), pub3.clone(), worktrees.clone());
-    let recovery2 = engine3.recover_on_startup().await.expect("recover_on_startup 2");
+    let recovery2 = engine3
+        .recover_on_startup()
+        .await
+        .expect("recover_on_startup 2");
     assert!(recovery2.waiting_human_runs.contains(&run.id));
 
     // Resume qa_escalation with retry + operator guidance -> resets retry_count = 0 at architect.
@@ -560,9 +616,9 @@ async fn workflow_hitl_crash_recovery_and_bounded_qa_retry() {
     assert_eq!(completed.status, "completed");
 
     let final_events = pub3.drain();
-    assert!(final_events
-        .iter()
-        .any(|e| matches!(e.event.kind, EventKind::WorkflowCompleted { run_id, .. } if run_id == run.id)));
+    assert!(final_events.iter().any(
+        |e| matches!(e.event.kind, EventKind::WorkflowCompleted { run_id, .. } if run_id == run.id)
+    ));
     assert!(final_events
         .iter()
         .any(|e| matches!(e.event.kind, EventKind::SessionCompleted { .. })));
@@ -573,6 +629,7 @@ async fn workflow_hitl_crash_recovery_and_bounded_qa_retry() {
     assert_eq!(seqs, expected_seqs, "checkpoint seqs must be monotonic");
     assert_eq!(cps.last().unwrap().stage, "completed");
 
+    cleanup_runs(&store, &[run.id]).await;
     assert!(store.delete_project(run.project_id).await.unwrap());
 }
 
@@ -801,5 +858,591 @@ async fn workflow_qa_abort_and_ask_user_interrupt_and_http_api() {
         .unwrap();
     assert_eq!(art_resp.status(), StatusCode::OK);
 
+    cleanup_runs(&store, &[run.id]).await;
+    assert!(store.delete_project(run.project_id).await.unwrap());
+}
+
+/// Regression: approving a PRD resolves the interrupt and *then* provisions the
+/// integration worktree. When that provisioning failed (repo_path not a git
+/// repo) the interrupt stayed resolved, stranding the run on `waiting_human`
+/// with nothing left to approve.
+#[tokio::test]
+async fn failed_prd_approval_reopens_interrupt_so_operator_can_retry() {
+    let url = database_url();
+    let store = match PgStore::connect(&url).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("skipping e2e_workflow test: postgres unreachable at {url}: {e}");
+            return;
+        }
+    };
+    store.migrate().await.expect("migrations");
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_s = repo.to_str().unwrap().to_string();
+
+    let publisher = Arc::new(RecordingPublisher::default());
+    let worktrees = WorktreeManager::new(Some(dir.path().join("worktrees")));
+    let engine = WorkflowEngine::with_worktrees(store.clone(), publisher.clone(), worktrees);
+
+    let run = engine
+        .start_run(StartWorkflowRequest {
+            project_id: None,
+            name: Some(format!("Reopen E2E {}", Uuid::new_v4())),
+            idea: Some("CRM".into()),
+            repo_path: Some(repo_s.clone()),
+            base_branch: Some("main".into()),
+            template: None,
+            max_retries: Some(3),
+        })
+        .await
+        .expect("start_run");
+    engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::MarketResearch,
+            json!({ "summary": "s" }),
+        )
+        .await
+        .expect("complete market_research");
+    store
+        .create_artifact(NewArtifact {
+            id: None,
+            run_id: run.id,
+            kind: "prd".into(),
+            title: "PRD".into(),
+            content_md: "# PRD".into(),
+            created_by: "prd_planner".into(),
+        })
+        .await
+        .expect("prd artifact");
+    let parked = engine
+        .complete_stage(run.id, WorkflowStage::PrdPlanner, json!({}))
+        .await
+        .expect("complete prd_planner");
+    assert_eq!(parked.status, "waiting_human");
+
+    let approve = || ResumeDecision::PrdReview {
+        approved: true,
+        feedback: None,
+    };
+
+    // repo_path exists but is not a git repo: provisioning fails.
+    let failed = engine.resume_run(run.id, None, approve()).await;
+    assert!(failed.is_err(), "approval must fail without a git repo");
+
+    let after_fail = store.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(after_fail.status, "waiting_human");
+    assert_eq!(after_fail.current_stage, "human_approval");
+    let reopened = store
+        .get_latest_pending_interrupt(run.id)
+        .await
+        .unwrap()
+        .expect("interrupt must be pending again");
+    assert_eq!(reopened.kind, "prd_review");
+    assert!(reopened.decision.is_none());
+    assert!(reopened.resolved_at.is_none());
+
+    // Operator fixes the repo and approves again: the same gate now works.
+    git_sync(&["-C", &repo_s, "init", "-q", "-b", "main"]);
+    git_sync(&["-C", &repo_s, "config", "user.email", "test@example.com"]);
+    git_sync(&["-C", &repo_s, "config", "user.name", "Council Test"]);
+    git_sync(&[
+        "-C",
+        &repo_s,
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "initial commit",
+    ]);
+
+    let resumed = engine
+        .resume_run(run.id, None, approve())
+        .await
+        .expect("approval succeeds once the repo is valid");
+    assert_eq!(resumed.status, "running");
+    assert_eq!(resumed.current_stage, "architect");
+    assert!(store
+        .get_latest_pending_interrupt(run.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // The DB is shared with other tests (and `recover_on_startup` re-dispatches
+    // every `running` run), so leave this run terminal and then remove it —
+    // a leftover test run would show up in the console as a failed run.
+    engine
+        .fail_stage(run.id, WorkflowStage::Architect, "test cleanup".into())
+        .await
+        .expect("finish run");
+    cleanup_runs(&store, &[run.id]).await;
+}
+
+#[tokio::test]
+async fn sibling_branch_report_survives_a_failed_run_and_retry_re_dispatches() {
+    // Two things are covered here:
+    //
+    //  1. A branch that reports after its sibling failed the run must not
+    //     have its report thrown away. The run stays failed, but the
+    //     branch's summary and changed files are recorded — the operator
+    //     needs them to decide what to do next.
+    //  2. `retry_run` puts the run back on its feet at the stage it died
+    //     on and re-dispatches every branch that has not reported.
+    let url = database_url();
+    let store = match PgStore::connect(&url).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("skipping e2e_workflow test: postgres unreachable at {url}: {e}");
+            return;
+        }
+    };
+    store.migrate().await.expect("migrations");
+
+    let (dir, repo) = init_temp_repo();
+    let worktrees = WorktreeManager::new(Some(dir.path().join("worktrees")));
+    let publisher = Arc::new(RecordingPublisher::default());
+    let engine =
+        WorkflowEngine::with_worktrees(store.clone(), publisher.clone(), worktrees.clone());
+
+    let run = engine
+        .start_run(StartWorkflowRequest {
+            project_id: None,
+            name: Some(format!("Retry E2E {}", Uuid::new_v4())),
+            idea: Some("Build a customer relationship system".into()),
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            base_branch: Some("main".into()),
+            template: None,
+            max_retries: Some(3),
+        })
+        .await
+        .expect("start_run");
+
+    engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::MarketResearch,
+            json!({ "summary": "In-house CRM is the right call." }),
+        )
+        .await
+        .expect("complete market_research");
+    engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::PrdPlanner,
+            json!({ "prd_markdown": "# PRD\nTurkish, project-centric" }),
+        )
+        .await
+        .expect("complete prd_planner");
+    engine
+        .resume_run(
+            run.id,
+            None,
+            ResumeDecision::PrdReview {
+                approved: true,
+                feedback: None,
+            },
+        )
+        .await
+        .expect("approve prd");
+    let architect_stage = engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::Architect,
+            json!({
+                "architecture_spec": "Fastify + Drizzle API, React UI",
+                "api_contract": "REST under /api/v1",
+            }),
+        )
+        .await
+        .expect("complete architect");
+    assert_eq!(architect_stage.current_stage, "architect_and_code");
+
+    // One branch fails the run.
+    let failed = engine
+        .fail_stage(
+            run.id,
+            WorkflowStage::FrontendDev,
+            "frontend incomplete".to_string(),
+        )
+        .await
+        .expect("fail frontend_dev");
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.current_stage, "frontend_dev");
+    publisher.drain();
+
+    // The sibling reports afterwards. Its report must be recorded, not
+    // rejected with "expected running".
+    let late = engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::BackendDev,
+            json!({ "summary": "Built the API", "changed_files": ["apps/api/src/server.ts"] }),
+        )
+        .await
+        .expect("late backend report is recorded");
+    assert_eq!(late.status, "failed", "the run stays failed");
+    let eng_after_late: EngineeringState =
+        serde_json::from_value(late.engineering_state.clone().unwrap()).unwrap();
+    assert!(eng_after_late.backend_done, "the late report was recorded");
+    assert_eq!(
+        eng_after_late.backend_summary.as_deref(),
+        Some("Built the API")
+    );
+
+    // Retry: the run is re-opened and both branches are re-dispatched.
+    let retried = engine.retry_run(run.id).await.expect("retry_run");
+    assert_eq!(retried.status, "running");
+    assert_eq!(retried.current_stage, "architect_and_code");
+    let eng_after_retry: EngineeringState =
+        serde_json::from_value(retried.engineering_state.clone().unwrap()).unwrap();
+    assert!(
+        !eng_after_retry.frontend_done,
+        "the failed branch owes a report"
+    );
+    assert!(
+        !eng_after_retry.backend_done,
+        "the sibling branch is re-dispatched too"
+    );
+
+    let retry_events = publisher.drain();
+    assert!(retry_events.iter().any(|e| {
+        e.channel == channels::STAGE_BACKEND_DEV
+            && matches!(
+                &e.event.kind,
+                EventKind::WorkflowStageAssigned {
+                    stage: WorkflowStage::BackendDev,
+                    ..
+                }
+            )
+    }));
+    assert!(retry_events.iter().any(|e| {
+        e.channel == channels::STAGE_FRONTEND_DEV
+            && matches!(
+                &e.event.kind,
+                EventKind::WorkflowStageAssigned {
+                    stage: WorkflowStage::FrontendDev,
+                    ..
+                }
+            )
+    }));
+
+    // A run that is not failed cannot be retried.
+    assert!(engine.retry_run(run.id).await.is_err());
+
+    cleanup_runs(&store, &[run.id]).await;
+}
+
+/// Input of the most recent assignment of `stage` that the engine published.
+fn last_assigned_input(events: &[EventEnvelope], stage: WorkflowStage) -> serde_json::Value {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.event.kind {
+            EventKind::WorkflowStageAssigned {
+                stage: assigned,
+                input,
+                ..
+            } if *assigned == stage => Some(input.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {stage:?} assignment was published"))
+}
+
+/// Drive a fresh run (no git repo) from `market_research` to the architect.
+async fn advance_to_architect(engine: &WorkflowEngine, run_id: Uuid) {
+    engine
+        .complete_stage(
+            run_id,
+            WorkflowStage::MarketResearch,
+            json!({ "summary": "demand validated" }),
+        )
+        .await
+        .unwrap();
+    engine
+        .complete_stage(
+            run_id,
+            WorkflowStage::PrdPlanner,
+            json!({ "prd_markdown": "# PRD\nWidget" }),
+        )
+        .await
+        .unwrap();
+    engine
+        .resume_run(
+            run_id,
+            None,
+            ResumeDecision::PrdReview {
+                approved: true,
+                feedback: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Drive a run from the architect through a backend-only build to QA.
+async fn advance_architect_to_qa(
+    engine: &WorkflowEngine,
+    run_id: Uuid,
+    architect_output: serde_json::Value,
+) {
+    engine
+        .complete_stage(run_id, WorkflowStage::Architect, architect_output)
+        .await
+        .unwrap();
+    engine
+        .complete_stage(
+            run_id,
+            WorkflowStage::BackendDev,
+            json!({ "changed_files": ["src/widget.rs"] }),
+        )
+        .await
+        .unwrap();
+    engine
+        .complete_stage(run_id, WorkflowStage::Integrator, json!({}))
+        .await
+        .unwrap();
+}
+
+/// QA that cannot finish, or that finds nothing to run, reports back instead
+/// of killing the run: the architect plans the fixes and the tests to add, and
+/// the developer receives that plan.
+#[tokio::test]
+async fn qa_that_cannot_finish_or_finds_no_tests_replans_instead_of_failing() {
+    let url = database_url();
+    let store = match PgStore::connect(&url).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("skipping e2e_workflow qa replan test: postgres unreachable at {url}: {e}");
+            return;
+        }
+    };
+    store.migrate().await.expect("migrations");
+
+    let publisher = Arc::new(RecordingPublisher::default());
+    let engine = WorkflowEngine::new(store.clone(), publisher.clone());
+    let run = engine
+        .start_run(StartWorkflowRequest {
+            project_id: None,
+            name: Some(format!("QA Replan E2E {}", Uuid::new_v4())),
+            idea: Some("Build a self-hosted analytics widget".into()),
+            repo_path: None,
+            base_branch: None,
+            template: None,
+            max_retries: Some(4),
+        })
+        .await
+        .expect("start_run");
+    advance_to_architect(&engine, run.id).await;
+    advance_architect_to_qa(&engine, run.id, json!({ "bugfix_target": "backend_only" })).await;
+
+    // --- 1. The QA agent dies (budget, crash, watchdog): the engine's
+    // `fail_stage` is how every one of those reaches it.
+    publisher.drain();
+    let replanned = engine
+        .fail_stage(
+            run.id,
+            WorkflowStage::QaRunner,
+            "agent qa_runner hit MAX_ITERATIONS=400 without calling complete_stage".into(),
+        )
+        .await
+        .expect("an unfinished QA stage is handled, not rejected");
+    assert_eq!(replanned.status, "running", "the run must not be failed");
+    assert_eq!(replanned.current_stage, "architect");
+    assert_eq!(
+        replanned.retry_count, 1,
+        "it still counts against the bound"
+    );
+
+    let events = publisher.drain();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event.kind, EventKind::WorkflowFailed { .. })),
+        "an unfinished QA stage must not publish workflow_failed"
+    );
+    let architect_input = last_assigned_input(&events, WorkflowStage::Architect);
+    assert_eq!(architect_input["qa_outcome"], "incomplete");
+    assert!(architect_input["qa_error_trace"]
+        .as_str()
+        .unwrap()
+        .contains("MAX_ITERATIONS=400"));
+
+    // --- 2. The architect plans; the developer receives the plan.
+    engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::Architect,
+            json!({
+                "bugfix_target": "backend_only",
+                "implementation_plan": "1. [backend] add the missing `test` script",
+            }),
+        )
+        .await
+        .unwrap();
+    let dev_input = last_assigned_input(&publisher.drain(), WorkflowStage::BackendDev);
+    assert_eq!(
+        dev_input["implementation_plan"],
+        "1. [backend] add the missing `test` script"
+    );
+    assert_eq!(dev_input["qa_outcome"], "incomplete");
+
+    engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::BackendDev,
+            json!({ "changed_files": ["package.json"] }),
+        )
+        .await
+        .unwrap();
+    engine
+        .complete_stage(run.id, WorkflowStage::Integrator, json!({}))
+        .await
+        .unwrap();
+
+    // --- 3. QA runs but there are no tests to run.
+    publisher.drain();
+    let no_tests = engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::QaRunner,
+            json!({
+                "passed": false,
+                "outcome": "no_tests",
+                "error_trace": "no test runner configured",
+                "missing_tests": ["api: empty filter", " api: empty filter ", "ui: export"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_tests.current_stage, "architect");
+    assert_eq!(no_tests.retry_count, 2);
+
+    let architect_input = last_assigned_input(&publisher.drain(), WorkflowStage::Architect);
+    assert_eq!(architect_input["qa_outcome"], "no_tests");
+    assert_eq!(
+        architect_input["qa_test_gaps"],
+        json!(["api: empty filter", "ui: export"]),
+        "gaps are trimmed and de-duplicated"
+    );
+    assert!(
+        architect_input.get("implementation_plan").is_none(),
+        "the previous plan answered a different failure and must not be reused"
+    );
+
+    // --- 4. The architect wrote its plan as an artifact but left it out of
+    // its report: the engine falls back to the artifact.
+    store
+        .create_artifact(NewArtifact {
+            id: None,
+            run_id: run.id,
+            kind: "implementation_plan".into(),
+            title: "Add the missing tests".into(),
+            content_md: "1. [backend] add tests for the empty filter".into(),
+            created_by: "architect".into(),
+        })
+        .await
+        .unwrap();
+    engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::Architect,
+            json!({ "bugfix_target": "backend_only" }),
+        )
+        .await
+        .unwrap();
+    let dev_input = last_assigned_input(&publisher.drain(), WorkflowStage::BackendDev);
+    assert_eq!(
+        dev_input["implementation_plan"],
+        "1. [backend] add tests for the empty filter"
+    );
+    assert_eq!(dev_input["qa_test_gaps"][0], "api: empty filter");
+
+    // --- 5. The tests are in, QA passes, and the run completes.
+    engine
+        .complete_stage(run.id, WorkflowStage::BackendDev, json!({}))
+        .await
+        .unwrap();
+    engine
+        .complete_stage(run.id, WorkflowStage::Integrator, json!({}))
+        .await
+        .unwrap();
+    let done = engine
+        .complete_stage(
+            run.id,
+            WorkflowStage::QaRunner,
+            json!({ "passed": true, "outcome": "passed", "summary": "12 tests passed" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed");
+    let state: CompanyState = serde_json::from_value(done.company_state).unwrap();
+    assert!(state.qa_passed);
+    assert_eq!(state.qa_outcome, Some(council_core::QaOutcome::Passed));
+    assert!(state.qa_test_gaps.is_empty(), "a pass clears the gaps");
+
+    cleanup_runs(&store, &[run.id]).await;
+    assert!(store.delete_project(run.project_id).await.unwrap());
+}
+
+/// An unfinished QA stage is bounded like any other QA failure: once the
+/// retries are spent the operator decides, and sees why.
+#[tokio::test]
+async fn unfinished_qa_escalates_to_the_operator_when_retries_are_exhausted() {
+    let url = database_url();
+    let store = match PgStore::connect(&url).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "skipping e2e_workflow qa escalation test: postgres unreachable at {url}: {e}"
+            );
+            return;
+        }
+    };
+    store.migrate().await.expect("migrations");
+
+    let publisher = Arc::new(RecordingPublisher::default());
+    let engine = WorkflowEngine::new(store.clone(), publisher.clone());
+    let run = engine
+        .start_run(StartWorkflowRequest {
+            project_id: None,
+            name: Some(format!("QA Escalation E2E {}", Uuid::new_v4())),
+            idea: Some("Build a self-hosted analytics widget".into()),
+            repo_path: None,
+            base_branch: None,
+            template: None,
+            max_retries: Some(1),
+        })
+        .await
+        .expect("start_run");
+    advance_to_architect(&engine, run.id).await;
+    advance_architect_to_qa(&engine, run.id, json!({ "bugfix_target": "backend_only" })).await;
+
+    let escalated = engine
+        .fail_stage(
+            run.id,
+            WorkflowStage::QaRunner,
+            "stage watchdog: agent `qa_runner` stopped reporting".into(),
+        )
+        .await
+        .expect("an unfinished QA stage is handled, not rejected");
+    assert_eq!(escalated.current_stage, "human_escalation");
+    assert_eq!(escalated.status, "waiting_human");
+
+    let interrupt = store
+        .get_latest_pending_interrupt(run.id)
+        .await
+        .unwrap()
+        .expect("a qa_escalation interrupt is waiting for the operator");
+    assert_eq!(interrupt.kind, InterruptKind::QaEscalation.as_str());
+    assert_eq!(interrupt.payload["qa_outcome"], "incomplete");
+    assert!(interrupt.payload["qa_error_trace"]
+        .as_str()
+        .unwrap()
+        .contains("stopped reporting"));
+
+    cleanup_runs(&store, &[run.id]).await;
     assert!(store.delete_project(run.project_id).await.unwrap());
 }

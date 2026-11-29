@@ -222,7 +222,9 @@ mod tests {
         let bytes = env.encode().unwrap();
         let back = TaskCommandEnvelope::decode(&bytes).unwrap();
         match back.command {
-            TaskCommand::CreateTask { title, created_by, .. } => {
+            TaskCommand::CreateTask {
+                title, created_by, ..
+            } => {
                 assert_eq!(title, "wire up the board");
                 assert_eq!(created_by, "planner");
             }

@@ -7,7 +7,7 @@
 > - [`crates/council-core/src/control.rs`](../crates/council-core/src/control.rs)
 > - [`crates/council-core/src/task.rs`](../crates/council-core/src/task.rs)
 > - [`crates/council-core/src/workflow.rs`](../crates/council-core/src/workflow.rs)
-> - [`ui/src/lib/types.ts`](../ui/src/lib/types.ts)
+> - [`crates/council-desktop/src/views/mod.rs`](../crates/council-desktop/src/views/mod.rs)
 
 All cross-process communication uses JSON-encoded UTF-8 payloads over Redis pub/sub and WebSocket (`/ws`).
 
@@ -119,7 +119,7 @@ Serialized with `#[serde(tag = "type", rename_all = "snake_case")]`.
 | `workflow_failed` | `run_id: Uuid`, `stage: WorkflowStage`, `error: string` | Added in v3 |
 | `interrupt_requested` | `interrupt_id: Uuid`, `run_id: Uuid`, `kind: InterruptKind`, `payload: any` | Added in v3 |
 | `interrupt_resolved` | `interrupt_id: Uuid`, `run_id: Uuid`, `kind: InterruptKind`, `decision: any` | Added in v3 |
-| `artifact_created` | `artifact_id: Uuid`, `run_id: Uuid`, `kind: ArtifactKind`, `version: i32`, `title: string`, `created_by: string` | Added in v3 |
+| `artifact_created` | `artifact_id: Uuid`, `run_id: Uuid`, `kind: ArtifactKind`, `version: i32`, `title: string`, `created_by: string` | Added in v3. `ArtifactKind` is `market_research \| prd \| architecture_spec \| api_contract \| qa_report \| implementation_plan` (`implementation_plan` is the planner's fix-and-extend-tests plan; a new value of an existing enum, not a new event type) |
 | `knowledge_indexed` | `doc_id: Uuid`, `collection: string`, `source_uri: string`, `chunk_count: usize` | Added in v3 |
 
 ### `Task` Schema
@@ -213,3 +213,22 @@ When executing Phase 4 engineering stages (`architect`, `backend_dev`, `frontend
 - `backend_branch` / `frontend_branch` / `branch`: worker branch (`council/<short8>-be`, `council/<short8>-fe`) when active
 - `backend_summary` / `frontend_summary`: summaries passed into `integrator` after parallel fan-in
 - `bugfix_target`: `"both" | "backend_only" | "frontend_only"`
+- `qa_outcome`: `"failed" | "no_tests" | "incomplete"` — how the latest QA pass ended, present only after a non-pass
+- `qa_error_trace`: the failure text QA reported (or a generated one when QA gave none)
+- `qa_test_gaps`: `string[]` — tests QA found missing or too thin
+- `implementation_plan`: the architect's plan for the current QA-driven iteration (fix tasks + tests to add/extend), handed to `backend_dev` / `frontend_dev` / `qa_runner`
+
+### QA report (`complete_stage` output for `qa_runner`)
+
+`qa_runner` always reports a verdict; `output` is one of:
+
+```json
+{ "passed": true,  "outcome": "passed",     "summary": "..." }
+{ "passed": false, "outcome": "failed",     "error_trace": "...", "missing_tests": ["api: empty filter"] }
+{ "passed": false, "outcome": "no_tests",   "error_trace": "...", "missing_tests": ["..."] }
+{ "passed": false, "outcome": "incomplete", "error_trace": "what stopped QA from running the checks" }
+```
+
+Only `outcome = "passed"` completes the run. Any other outcome (and a bare `passed: false`) increments `retry_count` and re-enters `architect`, which writes an `implementation_plan` artifact and returns it in its `complete_stage` output (`implementation_plan`). A contradictory report (`passed: true` with a non-pass `outcome`) is a non-pass. Once `retry_count` reaches `max_retries` the run pauses on a `qa_escalation` interrupt whose payload also carries `qa_outcome` and `qa_test_gaps`.
+
+A `qa_runner` stage that cannot report at all — its agent crashed, ran out of budget, or the watchdog gave up on it — is not failed: the engine converts the failure into an `incomplete` report and takes the same path.

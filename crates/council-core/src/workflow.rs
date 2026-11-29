@@ -57,6 +57,69 @@ impl BugfixTarget {
     }
 }
 
+/// How a QA verification pass ended.
+///
+/// Only [`QaOutcome::Passed`] lets a run complete. Every other outcome is a
+/// finished QA report that sends the run back to planning — including the
+/// ones where QA could not actually run the checks, because "there is nothing
+/// to verify with" is a gap to plan around, not a reason to kill the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QaOutcome {
+    /// Every verification command exited cleanly.
+    Passed,
+    /// Build, lint or tests ran and reported failures.
+    Failed,
+    /// The repository has no usable test suite for what was built.
+    NoTests,
+    /// QA could not finish: a tool was unavailable, the sandbox broke, or the
+    /// QA agent itself died before reporting.
+    Incomplete,
+}
+
+impl QaOutcome {
+    /// Canonical lowercase snake-case identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NoTests => "no_tests",
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    /// Parse an outcome string. Returns `None` for unrecognized values.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim() {
+            "passed" => Self::Passed,
+            "failed" => Self::Failed,
+            "no_tests" => Self::NoTests,
+            "incomplete" => Self::Incomplete,
+            _ => return None,
+        })
+    }
+
+    /// Whether this outcome lets the run complete.
+    pub fn is_pass(&self) -> bool {
+        matches!(self, Self::Passed)
+    }
+
+    /// Resolve the outcome of a QA report from its `passed` flag and optional
+    /// explicit `outcome`.
+    ///
+    /// An explicit non-pass outcome wins over `passed = true`, and anything
+    /// ambiguous resolves to [`QaOutcome::Failed`]: a run must never complete
+    /// on a report that does not clearly say the checks passed.
+    pub fn from_report(passed: Option<bool>, outcome: Option<&str>) -> Self {
+        match (outcome.and_then(Self::parse), passed) {
+            (Some(Self::Passed), Some(false)) => Self::Failed,
+            (Some(explicit), _) => explicit,
+            (None, Some(true)) => Self::Passed,
+            (None, _) => Self::Failed,
+        }
+    }
+}
+
 /// Execution lifecycle status of a workflow run persisted in `workflow_runs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -237,9 +300,21 @@ pub enum ArtifactKind {
     ApiContract,
     /// QA verification report and failure trace.
     QaReport,
+    /// Plan that fixes what a QA report found and extends the tests.
+    ImplementationPlan,
 }
 
 impl ArtifactKind {
+    /// Every artifact kind, in the order the console lists them.
+    pub const ALL: [Self; 6] = [
+        Self::MarketResearch,
+        Self::Prd,
+        Self::ArchitectureSpec,
+        Self::ApiContract,
+        Self::QaReport,
+        Self::ImplementationPlan,
+    ];
+
     /// Canonical lowercase snake-case identifier.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -248,6 +323,7 @@ impl ArtifactKind {
             Self::ArchitectureSpec => "architecture_spec",
             Self::ApiContract => "api_contract",
             Self::QaReport => "qa_report",
+            Self::ImplementationPlan => "implementation_plan",
         }
     }
 
@@ -259,6 +335,7 @@ impl ArtifactKind {
             "architecture_spec" => Self::ArchitectureSpec,
             "api_contract" => Self::ApiContract,
             "qa_report" => Self::QaReport,
+            "implementation_plan" => Self::ImplementationPlan,
             _ => return None,
         })
     }
@@ -282,6 +359,16 @@ pub struct CompanyState {
     pub changed_files: Vec<String>,
     pub qa_passed: bool,
     pub qa_error_trace: Option<String>,
+    /// How the latest QA pass ended. `None` until QA has reported.
+    #[serde(default)]
+    pub qa_outcome: Option<QaOutcome>,
+    /// Tests QA found missing or too thin, for the planner to schedule.
+    #[serde(default)]
+    pub qa_test_gaps: Vec<String>,
+    /// The planner's current fix-and-extend-tests plan. Cleared whenever QA
+    /// reports a non-pass, so a developer never works from a stale plan.
+    #[serde(default)]
+    pub implementation_plan: String,
     pub retry_count: u32,
     pub max_retries: u32,
 }
@@ -312,6 +399,9 @@ impl CompanyState {
             changed_files: Vec::new(),
             qa_passed: false,
             qa_error_trace: None,
+            qa_outcome: None,
+            qa_test_gaps: Vec::new(),
+            implementation_plan: String::new(),
             retry_count: 0,
             max_retries,
         }
@@ -552,10 +642,95 @@ mod tests {
     }
 
     #[test]
+    fn qa_outcome_only_passes_on_a_clear_pass() {
+        // A plain pass/fail report, as the QA agent has always sent.
+        assert_eq!(QaOutcome::from_report(Some(true), None), QaOutcome::Passed);
+        assert_eq!(QaOutcome::from_report(Some(false), None), QaOutcome::Failed);
+        // No flag at all is not a pass.
+        assert_eq!(QaOutcome::from_report(None, None), QaOutcome::Failed);
+        assert_eq!(
+            QaOutcome::from_report(None, Some("garbage")),
+            QaOutcome::Failed
+        );
+
+        // The explicit outcomes that mean "QA could not vouch for this".
+        assert_eq!(
+            QaOutcome::from_report(Some(false), Some("no_tests")),
+            QaOutcome::NoTests
+        );
+        assert_eq!(
+            QaOutcome::from_report(Some(false), Some("incomplete")),
+            QaOutcome::Incomplete
+        );
+
+        // Contradictory reports resolve against completing the run.
+        assert_eq!(
+            QaOutcome::from_report(Some(true), Some("no_tests")),
+            QaOutcome::NoTests
+        );
+        assert_eq!(
+            QaOutcome::from_report(Some(true), Some("failed")),
+            QaOutcome::Failed
+        );
+        assert_eq!(
+            QaOutcome::from_report(Some(false), Some("passed")),
+            QaOutcome::Failed
+        );
+
+        assert!(QaOutcome::Passed.is_pass());
+        for outcome in [QaOutcome::Failed, QaOutcome::NoTests, QaOutcome::Incomplete] {
+            assert!(!outcome.is_pass());
+            assert_eq!(QaOutcome::parse(outcome.as_str()), Some(outcome));
+        }
+    }
+
+    #[test]
+    fn every_artifact_kind_roundtrips_through_its_identifier() {
+        for kind in ArtifactKind::ALL {
+            assert_eq!(ArtifactKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(
+            ArtifactKind::parse("implementation_plan"),
+            Some(ArtifactKind::ImplementationPlan)
+        );
+    }
+
+    #[test]
+    fn company_state_saved_before_qa_replanning_still_loads() {
+        // Runs persisted before the QA -> planner loop have none of its
+        // fields; they must keep deserializing instead of orphaning the run.
+        let project_id = Uuid::new_v4();
+        let mut value = serde_json::to_value(CompanyState::new(
+            project_id,
+            "idea",
+            "collection",
+            None,
+            "main",
+            3,
+        ))
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        for key in ["qa_outcome", "qa_test_gaps", "implementation_plan"] {
+            assert!(obj.remove(key).is_some(), "{key} was serialized");
+        }
+
+        let loaded: CompanyState = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.qa_outcome, None);
+        assert!(loaded.qa_test_gaps.is_empty());
+        assert!(loaded.implementation_plan.is_empty());
+    }
+
+    #[test]
     fn bugfix_target_and_engineering_state_roundtrip() {
         assert_eq!(BugfixTarget::Both.as_str(), "both");
-        assert_eq!(BugfixTarget::parse("backend_only"), Some(BugfixTarget::BackendOnly));
-        assert_eq!(BugfixTarget::parse("frontend_only"), Some(BugfixTarget::FrontendOnly));
+        assert_eq!(
+            BugfixTarget::parse("backend_only"),
+            Some(BugfixTarget::BackendOnly)
+        );
+        assert_eq!(
+            BugfixTarget::parse("frontend_only"),
+            Some(BugfixTarget::FrontendOnly)
+        );
         assert_eq!(BugfixTarget::parse("unknown"), None);
 
         let mut eng = EngineeringState {

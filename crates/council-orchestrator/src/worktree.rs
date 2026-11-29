@@ -85,6 +85,7 @@ impl WorktreeManager {
         run_id: Uuid,
     ) -> Result<WorktreeHandle, WorktreeError> {
         ensure_git_repo(repo_path).await?;
+        ensure_base_ref(repo_path, base_branch).await?;
         let short = short_run_id(run_id);
         let branch = format!("council/{short}");
         let rdir = self.run_dir(repo_path, run_id);
@@ -141,6 +142,7 @@ impl WorktreeManager {
         role_suffix: &str,
     ) -> Result<WorktreeHandle, WorktreeError> {
         ensure_git_repo(repo_path).await?;
+        ensure_base_ref(repo_path, integration_branch).await?;
         let short = short_run_id(run_id);
         let branch = format!("council/{short}-{role_suffix}");
         let rdir = self.run_dir(repo_path, run_id);
@@ -304,6 +306,49 @@ async fn ensure_git_repo(path: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
+/// Make sure the repository has a commit to branch from, and that
+/// `base_branch` resolves to one.
+///
+/// A project directory that was just `git init`ed has no commits at all,
+/// and `git worktree add` refuses to branch from an unborn branch:
+/// `fatal: invalid reference: main`. The same happens when the repository
+/// has commits on `master` but the run asks for `main`.
+///
+/// Neither is worth failing a run over — they are what "here is an empty
+/// project folder" looks like. So: create the empty initial commit the
+/// repository is missing, and add the base branch if it does not exist yet.
+/// An existing branch is never moved.
+async fn ensure_base_ref(repo_path: &Path, base_branch: &str) -> Result<(), WorktreeError> {
+    let repo = path_str(repo_path)?;
+
+    let (code, _, _) = run_git(&["-C", repo, "rev-parse", "--verify", "HEAD"]).await?;
+    if code != 0 {
+        // No commits at all: make the first one, on the base branch.
+        run_git_checked(&["-C", repo, "checkout", "-B", base_branch]).await?;
+        run_git_checked(&[
+            "-C",
+            repo,
+            "commit",
+            "--allow-empty",
+            "-m",
+            "chore: initial commit",
+        ])
+        .await?;
+        info!(path = %repo_path.display(), branch = %base_branch, "created the initial commit for an empty repository");
+        return Ok(());
+    }
+
+    // The repository has commits. If the base branch does not exist, add
+    // it at HEAD — creating a branch, never moving an existing one.
+    let ref_name = format!("refs/heads/{base_branch}");
+    let (code, _, _) = run_git(&["-C", repo, "show-ref", "--verify", "--quiet", &ref_name]).await?;
+    if code != 0 {
+        run_git_checked(&["-C", repo, "branch", base_branch, "HEAD"]).await?;
+        info!(path = %repo_path.display(), branch = %base_branch, "base branch did not exist; created it at HEAD");
+    }
+    Ok(())
+}
+
 async fn run_git(args: &[&str]) -> Result<(i32, String, String), WorktreeError> {
     let out = Command::new("git").args(args).output().await?;
     Ok((
@@ -350,6 +395,19 @@ mod tests {
         std::fs::write(repo.join("README.md"), "# App\n").unwrap();
         git_sync(&["-C", repo_s, "add", "README.md"]);
         git_sync(&["-C", repo_s, "commit", "-q", "-m", "initial commit"]);
+        (dir, repo)
+    }
+
+    /// A repository that was just `git init`ed: no commits, and the
+    /// branch it points at does not exist either.
+    fn init_empty_repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_str().unwrap();
+        git_sync(&["-C", repo_s, "init", "-q", "-b", "master"]);
+        git_sync(&["-C", repo_s, "config", "user.email", "test@example.com"]);
+        git_sync(&["-C", repo_s, "config", "user.name", "Council Test"]);
         (dir, repo)
     }
 
@@ -439,5 +497,64 @@ mod tests {
         mgr.cleanup_run_worktrees(&repo, run_id).await.unwrap();
         assert!(!int_wt.path.exists());
         assert!(!be_retry.path.exists());
+    }
+
+    #[tokio::test]
+    async fn an_empty_repository_gets_an_initial_commit_and_a_base_branch() {
+        // A project folder that was just `git init`ed has no commits, and
+        // `git worktree add` refuses to branch from an unborn branch.
+        // Council makes the commit it needs instead of failing the run.
+        let (dir, repo) = init_empty_repo();
+        let mgr = WorktreeManager::new(Some(dir.path().join("worktrees")));
+        let run_id = Uuid::new_v4();
+
+        let handle = mgr
+            .ensure_integration_worktree(&repo, "main", run_id)
+            .await
+            .expect("integration worktree for an empty repository");
+
+        assert!(handle.path.join(".git").exists());
+        let (code, stdout, _) =
+            run_git(&["-C", repo.to_str().unwrap(), "log", "--oneline", "main"])
+                .await
+                .unwrap();
+        assert_eq!(code, 0, "the base branch has a commit");
+        assert!(stdout.contains("initial commit"), "stdout was {stdout:?}");
+
+        // The worker branch is created from the same base.
+        let worker = mgr
+            .prepare_worker_worktree(&repo, "main", run_id, "be")
+            .await
+            .expect("worker worktree for an empty repository");
+        assert!(worker.path.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn a_missing_base_branch_is_added_at_head_without_moving_anything() {
+        // The repository has commits on `master`, the run asks for `main`.
+        // `main` is added at HEAD; `master` is left exactly where it was.
+        let (dir, repo) = init_temp_repo();
+        let repo_s = repo.to_str().unwrap();
+        // The repo has commits on `master`; the run asks for `feature`.
+        git_sync(&["-C", repo_s, "branch", "-m", "main", "master"]);
+        let mgr = WorktreeManager::new(Some(dir.path().join("worktrees")));
+        let run_id = Uuid::new_v4();
+
+        let (code, _, _) = run_git(&["-C", repo_s, "rev-parse", "--verify", "refs/heads/feature"])
+            .await
+            .unwrap();
+        assert_ne!(code, 0, "precondition: the branch does not exist");
+
+        mgr.ensure_integration_worktree(&repo, "feature", run_id)
+            .await
+            .expect("integration worktree with a new base branch");
+
+        let (code, stdout, _) = run_git(&["-C", repo_s, "branch", "--list"]).await.unwrap();
+        assert_eq!(code, 0);
+        assert!(stdout.contains("feature"), "the base branch was added");
+        assert!(
+            stdout.contains("master"),
+            "the existing branch is untouched"
+        );
     }
 }

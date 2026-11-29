@@ -32,11 +32,7 @@ impl AppState {
         Self::with_agents(bus, board_store, Vec::new())
     }
 
-    pub fn with_agents(
-        bus: Bus,
-        board_store: BoardStore,
-        agents: Vec<AgentSpec>,
-    ) -> Arc<Self> {
+    pub fn with_agents(bus: Bus, board_store: BoardStore, agents: Vec<AgentSpec>) -> Arc<Self> {
         let knowledge = Arc::new(KnowledgeService::from_env(None));
         Self::with_services(bus, board_store, agents, None, knowledge)
     }

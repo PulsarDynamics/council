@@ -41,9 +41,7 @@ pub enum ControlEvent {
     /// "Reset this agent's accumulated session state." Used after a
     /// successful handoff to free memory, or by the user to manually
     /// clear.
-    ResetSession {
-        agent: String,
-    },
+    ResetSession { agent: String },
     /// "The providers file changed — reload it." Sent by the orchestrator
     /// right after a POST/DELETE on /api/providers. The agent ALSO
     /// watches the file via `notify` (so hand-edits are picked up
@@ -88,7 +86,12 @@ mod tests {
         let bytes = env.encode().unwrap();
         let back = ControlEnvelope::decode(&bytes).unwrap();
         match back.event {
-            ControlEvent::SwapProvider { agent, provider, model, reason } => {
+            ControlEvent::SwapProvider {
+                agent,
+                provider,
+                model,
+                reason,
+            } => {
                 assert_eq!(agent, "planner");
                 assert_eq!(provider, "anthropic");
                 assert_eq!(model.as_deref(), Some("claude-sonnet-4-5"));

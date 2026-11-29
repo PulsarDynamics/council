@@ -43,7 +43,7 @@ pub async fn version() -> impl IntoResponse {
     }))
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentDto {
     pub name: String,
     pub subscribes: Vec<String>,
@@ -83,12 +83,12 @@ pub async fn list_agents(
     Ok(Json(list))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitGoalRequest {
     pub goal: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitGoalResponse {
     pub session_id: Uuid,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -111,7 +111,10 @@ pub async fn submit_goal(
         .bus
         .publish(&EventEnvelope::new(
             channels::BROADCAST,
-            Event::new(session_id, council_core::EventKind::SessionCreated { goal: goal.into() }),
+            Event::new(
+                session_id,
+                council_core::EventKind::SessionCreated { goal: goal.into() },
+            ),
         ))
         .await
         .context("publishing SessionCreated")
@@ -122,7 +125,12 @@ pub async fn submit_goal(
         .bus
         .publish(&EventEnvelope::new(
             channels::GOAL,
-            Event::new(session_id, council_core::EventKind::UserMessage { content: goal.into() }),
+            Event::new(
+                session_id,
+                council_core::EventKind::UserMessage {
+                    content: goal.into(),
+                },
+            ),
         ))
         .await
         .context("publishing UserMessage")
@@ -145,7 +153,7 @@ fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
 /// `council:session:<id>:meta` is a Redis hash with the fields below.
 const SESSION_EVENTS_TTL_SECS: u64 = 24 * 60 * 60;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: Uuid,
     pub goal: String,
@@ -157,10 +165,7 @@ pub struct SessionMeta {
 
 /// Persist a session envelope: pushes onto the events list and
 /// upserts the meta hash. Idempotent.
-pub async fn persist_event(
-    state: &AppState,
-    envelope: &EventEnvelope,
-) -> Result<(), String> {
+pub async fn persist_event(state: &AppState, envelope: &EventEnvelope) -> Result<(), String> {
     // Streaming deltas are live-UI only — a session can produce hundreds
     // per turn, and the canonical `AgentMessage` lands on the same
     // channel right after. Persisting deltas would bloat the history
@@ -260,7 +265,9 @@ pub async fn list_sessions(
         .map_err(internal)?;
     let mut out: Vec<SessionMeta> = Vec::with_capacity(ids.len());
     for id_s in ids {
-        let Ok(id) = Uuid::parse_str(&id_s) else { continue };
+        let Ok(id) = Uuid::parse_str(&id_s) else {
+            continue;
+        };
         let key_meta = format!("council:session:{id}:meta");
         let map: std::collections::HashMap<String, String> =
             conn.hgetall(&key_meta).await.map_err(internal)?;
@@ -276,7 +283,10 @@ pub async fn list_sessions(
             goal: map.get("goal").cloned().unwrap_or_default(),
             created_at: map.get("created_at").cloned().unwrap_or_default(),
             completed_at: map.get("completed_at").cloned(),
-            status: map.get("status").cloned().unwrap_or_else(|| "unknown".into()),
+            status: map
+                .get("status")
+                .cloned()
+                .unwrap_or_else(|| "unknown".into()),
             event_count,
         });
     }
@@ -312,18 +322,14 @@ pub async fn get_session_tasks(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<council_core::Task>>, (StatusCode, String)> {
-    let tasks = state
-        .board_store
-        .list(id, None)
-        .await
-        .map_err(internal)?;
+    let tasks = state.board_store.list(id, None).await.map_err(internal)?;
     Ok(Json(tasks))
 }
 
 // ---------------- providers file ----------------
 
 /// Return the on-disk path of the providers file plus its current contents.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvidersView {
     pub path: String,
     pub providers: std::collections::BTreeMap<String, ProviderEntry>,
@@ -338,7 +344,7 @@ pub async fn get_providers() -> Result<Json<ProvidersView>, (StatusCode, String)
     }))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertProviderRequest {
     pub name: String,
     pub kind: ProviderKind,
@@ -347,7 +353,7 @@ pub struct UpsertProviderRequest {
     pub default_model: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertProviderResponse {
     pub path: String,
     pub wrote: bool,
@@ -421,7 +427,7 @@ async fn notify_agents(state: &Arc<crate::state::AppState>) {
 
 // ---------------- control plane ----------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwapProviderRequest {
     /// Which agent should swap.
     pub agent: String,
@@ -435,7 +441,7 @@ pub struct SwapProviderRequest {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwapProviderResponse {
     pub dispatched: bool,
     pub message: String,
@@ -494,11 +500,7 @@ pub async fn swap_provider(
             reason: req.reason.clone(),
         },
     };
-    state
-        .bus
-        .publish_control(&env)
-        .await
-        .map_err(internal)?;
+    state.bus.publish_control(&env).await.map_err(internal)?;
     Ok(Json(SwapProviderResponse {
         dispatched: true,
         message: format!(
@@ -508,12 +510,12 @@ pub async fn swap_provider(
     }))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResetSessionRequest {
     pub agent: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResetSessionResponse {
     pub dispatched: bool,
 }
@@ -531,22 +533,18 @@ pub async fn reset_session(
             agent: req.agent.clone(),
         },
     };
-    state
-        .bus
-        .publish_control(&env)
-        .await
-        .map_err(internal)?;
+    state.bus.publish_control(&env).await.map_err(internal)?;
     Ok(Json(ResetSessionResponse { dispatched: true }))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelSessionRequest {
     pub session_id: Uuid,
     #[serde(default)]
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelSessionResponse {
     pub dispatched: bool,
     pub message: String,
@@ -567,11 +565,7 @@ pub async fn cancel_session(
             reason: req.reason.clone(),
         },
     };
-    state
-        .bus
-        .publish_control(&env)
-        .await
-        .map_err(internal)?;
+    state.bus.publish_control(&env).await.map_err(internal)?;
     Ok(Json(CancelSessionResponse {
         dispatched: true,
         message: format!(
@@ -632,7 +626,7 @@ pub async fn list_projects(
     Ok(Json(projects))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateProjectRequest {
     pub name: String,
     pub idea: String,
@@ -671,7 +665,7 @@ pub async fn create_project(
     Ok((StatusCode::CREATED, Json(project)))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchKnowledgeRequest {
     pub collection: String,
     pub query: String,
@@ -692,7 +686,10 @@ pub async fn search_knowledge(
 ) -> Result<Json<Vec<SearchHit>>, (StatusCode, String)> {
     let collection = req.collection.trim();
     if collection.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "collection must not be empty".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "collection must not be empty".into(),
+        ));
     }
     let source_type = parse_source_type_opt(req.source_type.as_deref())?;
     let hits = state
@@ -728,12 +725,19 @@ pub async fn list_knowledge_sources(
 ) -> Result<Json<Vec<SourceSummary>>, (StatusCode, String)> {
     let collection = query.collection.trim();
     if collection.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "collection must not be empty".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "collection must not be empty".into(),
+        ));
     }
     let source_type = parse_source_type_opt(query.source_type.as_deref())?;
     let sources = state
         .knowledge
-        .list_sources(collection, source_type, query.limit.unwrap_or(50).clamp(1, 500))
+        .list_sources(
+            collection,
+            source_type,
+            query.limit.unwrap_or(50).clamp(1, 500),
+        )
         .await
         .map_err(knowledge_err)?;
     Ok(Json(sources))
@@ -749,7 +753,9 @@ struct ParsedUpload {
     collection: Option<String>,
 }
 
-async fn read_upload_multipart(mut multipart: Multipart) -> Result<ParsedUpload, (StatusCode, String)> {
+async fn read_upload_multipart(
+    mut multipart: Multipart,
+) -> Result<ParsedUpload, (StatusCode, String)> {
     let mut filename: Option<String> = None;
     let mut content_type: Option<String> = None;
     let mut bytes: Option<Vec<u8>> = None;
@@ -758,11 +764,12 @@ async fn read_upload_multipart(mut multipart: Multipart) -> Result<ParsedUpload,
     let mut ingested_by: Option<String> = None;
     let mut collection: Option<String> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid multipart payload: {e}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid multipart payload: {e}"),
+        )
+    })? {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
@@ -774,7 +781,10 @@ async fn read_upload_multipart(mut multipart: Multipart) -> Result<ParsedUpload,
                     .or_else(|| Some("upload.bin".to_string()));
                 content_type = field.content_type().map(str::to_string);
                 let data = field.bytes().await.map_err(|e| {
-                    (StatusCode::BAD_REQUEST, format!("reading multipart file: {e}"))
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("reading multipart file: {e}"),
+                    )
                 })?;
                 bytes = Some(data.to_vec());
             }
@@ -801,7 +811,10 @@ async fn read_upload_multipart(mut multipart: Multipart) -> Result<ParsedUpload,
         )
     })?;
     if bytes.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "uploaded file must not be empty".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "uploaded file must not be empty".into(),
+        ));
     }
 
     Ok(ParsedUpload {
@@ -815,11 +828,15 @@ async fn read_upload_multipart(mut multipart: Multipart) -> Result<ParsedUpload,
     })
 }
 
-async fn non_empty_text(field: axum::extract::multipart::Field<'_>) -> Result<Option<String>, (StatusCode, String)> {
-    let text = field
-        .text()
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("reading multipart text field: {e}")))?;
+async fn non_empty_text(
+    field: axum::extract::multipart::Field<'_>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let text = field.text().await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("reading multipart text field: {e}"),
+        )
+    })?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         Ok(None)
@@ -890,9 +907,7 @@ pub async fn upload_knowledge_document(
 
 // ---------------- workflows & HITL ----------------
 
-fn require_workflow_engine(
-    state: &AppState,
-) -> Result<&Arc<WorkflowEngine>, (StatusCode, String)> {
+fn require_workflow_engine(state: &AppState) -> Result<&Arc<WorkflowEngine>, (StatusCode, String)> {
     state.workflow_engine.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -936,7 +951,7 @@ pub struct ListWorkflowInterruptsQuery {
 }
 
 /// Request body for `POST /api/workflows/:id/resume`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeWorkflowRequest {
     #[serde(default)]
     pub interrupt_id: Option<Uuid>,
@@ -973,7 +988,12 @@ async fn handle_get_workflow(
         .get_workflow_run(id)
         .await
         .map_err(internal)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("workflow run {id} not found")))?;
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("workflow run {id} not found"),
+            )
+        })?;
     Ok(Json(run))
 }
 
@@ -1028,6 +1048,24 @@ async fn handle_resume_workflow(
         .await
         .map_err(workflow_err)?;
     Ok(Json(run))
+}
+
+async fn handle_retry_workflow(
+    engine: &WorkflowEngine,
+    id: Uuid,
+) -> Result<Json<WorkflowRunRecord>, (StatusCode, String)> {
+    let run = engine.retry_run(id).await.map_err(workflow_err)?;
+    Ok(Json(run))
+}
+
+/// POST /api/workflows/:id/retry — re-open a failed run and re-dispatch the
+/// work that has not reported yet.
+pub async fn retry_workflow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowRunRecord>, (StatusCode, String)> {
+    let engine = require_workflow_engine(&state)?;
+    handle_retry_workflow(engine, id).await
 }
 
 /// POST /api/workflows — start a durable AI Company workflow run.
@@ -1163,6 +1201,12 @@ pub fn workflow_router(engine: Arc<WorkflowEngine>) -> axum::Router {
                     handle_resume_workflow(&e, id, r).await
                 },
             ),
+        )
+        .route(
+            "/api/workflows/:id/retry",
+            post(|State(e): State<Arc<WorkflowEngine>>, Path(id): Path<Uuid>| async move {
+                handle_retry_workflow(&e, id).await
+            }),
         )
         .with_state(engine)
 }

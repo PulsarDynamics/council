@@ -228,9 +228,8 @@ allowed = ["read_file", "ask_user", "delegate_to"]
 
     #[test]
     fn parses_partial_sandbox_block_with_hardened_defaults() {
-        let toml_str = format!(
-            "{PLANNER_TOML}\n[sandbox]\nenabled = true\nimage = \"rust:1.82-bookworm\"\n"
-        );
+        let toml_str =
+            format!("{PLANNER_TOML}\n[sandbox]\nenabled = true\nimage = \"rust:1.82-bookworm\"\n");
         let spec: AgentSpec = toml::from_str(&toml_str).unwrap();
         let sbx = spec.effective_sandbox().expect("enabled sandbox");
         assert_eq!(sbx.image, "rust:1.82-bookworm");

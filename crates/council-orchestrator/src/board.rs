@@ -50,10 +50,7 @@ async fn handle_command(env: TaskCommandEnvelope, state: &AppState) {
                 TaskCommand::FailTask { .. } => EventKind::TaskFailed { task },
                 TaskCommand::CancelTask { .. } => EventKind::TaskCancelled { task },
             };
-            let envelope = EventEnvelope::new(
-                channels::TASKS,
-                Event::new(session_id, event_kind),
-            );
+            let envelope = EventEnvelope::new(channels::TASKS, Event::new(session_id, event_kind));
             if let Err(e) = state.bus.publish(&envelope).await {
                 warn!(error = %e, session = %session_id, "failed to publish task event");
             }
@@ -65,10 +62,7 @@ async fn handle_command(env: TaskCommandEnvelope, state: &AppState) {
                 source: "task_board".into(),
                 message: format_command_error(&e, &env.command),
             };
-            let envelope = EventEnvelope::new(
-                channels::TASKS,
-                Event::new(session_id, err_kind),
-            );
+            let envelope = EventEnvelope::new(channels::TASKS, Event::new(session_id, err_kind));
             let _ = state.bus.publish(&envelope).await;
             warn!(error = %e, session = %session_id, "task command rejected");
         }

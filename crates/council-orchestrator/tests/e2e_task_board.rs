@@ -89,7 +89,10 @@ async fn cleanup(url: &str, session_id: Uuid) {
 #[tokio::test]
 async fn board_storage_roundtrip() {
     if !redis_available(&redis_url()).await {
-        eprintln!("skipping board_storage_roundtrip: Redis not reachable at {}", redis_url());
+        eprintln!(
+            "skipping board_storage_roundtrip: Redis not reachable at {}",
+            redis_url()
+        );
         return;
     }
     let url = redis_url();
@@ -113,7 +116,11 @@ async fn board_storage_roundtrip() {
     assert_eq!(t.session_id, session_id);
 
     // Verify it's queryable.
-    let from_redis = store.get(session_id, t.id).await.expect("get").expect("present");
+    let from_redis = store
+        .get(session_id, t.id)
+        .await
+        .expect("get")
+        .expect("present");
     assert_eq!(from_redis.status, TaskStatus::Pending);
     assert_eq!(from_redis.title, "wire the board");
 
@@ -131,9 +138,15 @@ async fn board_storage_roundtrip() {
     assert!(t.claimed_at.is_some());
 
     // Verify status-set membership moved.
-    let pending = store.list(session_id, Some(TaskStatus::Pending)).await.unwrap();
+    let pending = store
+        .list(session_id, Some(TaskStatus::Pending))
+        .await
+        .unwrap();
     assert!(!pending.iter().any(|x| x.id == t.id));
-    let claimed = store.list(session_id, Some(TaskStatus::Claimed)).await.unwrap();
+    let claimed = store
+        .list(session_id, Some(TaskStatus::Claimed))
+        .await
+        .unwrap();
     assert!(claimed.iter().any(|x| x.id == t.id));
 
     // CompleteTask -> Completed

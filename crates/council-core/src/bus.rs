@@ -93,7 +93,12 @@ mod tests {
     fn envelope_roundtrips_through_json() {
         let env = EventEnvelope::new(
             channels::GOAL,
-            Event::new(Uuid::new_v4(), EventKind::UserMessage { content: "hi".into() }),
+            Event::new(
+                Uuid::new_v4(),
+                EventKind::UserMessage {
+                    content: "hi".into(),
+                },
+            ),
         );
         let bytes = env.encode().unwrap();
         let back = EventEnvelope::decode(&bytes).unwrap();

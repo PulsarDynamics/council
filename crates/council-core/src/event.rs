@@ -3,7 +3,7 @@
 //! has a stable `id` (UUID v4), a `session_id` it belongs to, an ISO-8601 `timestamp`,
 //! and a `kind` discriminator. Adding a new event kind is a breaking change to the wire
 //! contract — bump `WIRE_CONTRACT_VERSION` (in `task.rs`) and update the
-//! UI's TypeScript types in `ui/src/lib/types.ts` in the same PR.
+//! desktop UI formatters in `crates/council-desktop/src/views/mod.rs` in the same PR.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,11 @@ pub enum EventKind {
     /// An agent's intermediate reasoning (shown collapsed in the UI by default).
     AgentThinking { agent: String, content: String },
     /// An agent invoked a tool.
-    ToolCall { agent: String, tool: String, args: serde_json::Value },
+    ToolCall {
+        agent: String,
+        tool: String,
+        args: serde_json::Value,
+    },
     /// Result of a tool invocation.
     ToolResult {
         agent: String,
@@ -67,7 +71,10 @@ pub enum EventKind {
         diff: Option<String>,
     },
     /// Lifecycle status of an agent process.
-    AgentStatus { agent: String, status: AgentLifecycle },
+    AgentStatus {
+        agent: String,
+        status: AgentLifecycle,
+    },
     /// An LLM call was made (token usage + duration for observability).
     LlmCall {
         agent: String,
@@ -191,7 +198,9 @@ mod tests {
     fn event_roundtrips_through_json() {
         let event = Event::new(
             Uuid::new_v4(),
-            EventKind::UserMessage { content: "hello".into() },
+            EventKind::UserMessage {
+                content: "hello".into(),
+            },
         );
         let json = serde_json::to_string(&event).unwrap();
         let back: Event = serde_json::from_str(&json).unwrap();
@@ -203,7 +212,10 @@ mod tests {
     fn event_kind_uses_snake_case_tag() {
         let event = Event::new(
             Uuid::new_v4(),
-            EventKind::AgentMessage { agent: "planner".into(), content: "hi".into() },
+            EventKind::AgentMessage {
+                agent: "planner".into(),
+                content: "hi".into(),
+            },
         );
         let v: serde_json::Value = serde_json::to_value(&event).unwrap();
         assert_eq!(v["kind"]["type"], "agent_message");

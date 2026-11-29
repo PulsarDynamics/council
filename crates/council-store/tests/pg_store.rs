@@ -227,10 +227,7 @@ async fn workflow_checkpoints_interrupts_and_artifacts_roundtrip() {
         .list_checkpoints(run.id)
         .await
         .expect("list_checkpoints");
-    assert_eq!(
-        cps.iter().map(|c| c.seq).collect::<Vec<_>>(),
-        vec![0, 1, 2]
-    );
+    assert_eq!(cps.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![0, 1, 2]);
 
     // Update run to waiting_human.
     let updated = store
@@ -313,7 +310,11 @@ async fn workflow_checkpoints_interrupts_and_artifacts_roundtrip() {
         "Initial PRD"
     );
     assert_eq!(
-        store.list_artifacts(run.id, Some("prd")).await.unwrap().len(),
+        store
+            .list_artifacts(run.id, Some("prd"))
+            .await
+            .unwrap()
+            .len(),
         2
     );
     assert_eq!(store.list_artifacts(run.id, None).await.unwrap().len(), 3);
@@ -367,15 +368,13 @@ async fn workflow_checkpoints_interrupts_and_artifacts_roundtrip() {
         .is_none());
     assert_eq!(store.list_interrupts(run.id, None).await.unwrap().len(), 1);
     assert_eq!(
-        store
-            .get_interrupt(intr.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        store.get_interrupt(intr.id).await.unwrap().unwrap().status,
         "resolved"
     );
 
     // Cleanup cascades runs, checkpoints, interrupts, and artifacts.
-    assert!(store.delete_project(project.id).await.expect("delete_project"));
+    assert!(store
+        .delete_project(project.id)
+        .await
+        .expect("delete_project"));
 }

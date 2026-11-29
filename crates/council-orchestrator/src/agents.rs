@@ -39,11 +39,26 @@ pub struct ProcessManager {
 /// publish `agent_status` events on the bus.
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
-    Started { name: String },
-    Stdout { name: String, line: String },
-    Exited { name: String, code: Option<i32> },
-    Restarting { name: String, attempt: u32, delay_ms: u64 },
-    Failed { name: String, error: String },
+    Started {
+        name: String,
+    },
+    Stdout {
+        name: String,
+        line: String,
+    },
+    Exited {
+        name: String,
+        code: Option<i32>,
+    },
+    Restarting {
+        name: String,
+        attempt: u32,
+        delay_ms: u64,
+    },
+    Failed {
+        name: String,
+        error: String,
+    },
 }
 
 impl ProcessManager {
@@ -84,11 +99,7 @@ impl ProcessManager {
                 }
             }
             if !seen_names.insert(spec.name.clone()) {
-                anyhow::bail!(
-                    "duplicate agent name {:?} in {}",
-                    spec.name,
-                    path.display()
-                );
+                anyhow::bail!("duplicate agent name {:?} in {}", spec.name, path.display());
             }
             agents.push(ManagedAgent {
                 spec,
@@ -98,10 +109,7 @@ impl ProcessManager {
             });
         }
         agents.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
-        Ok(Self {
-            agents,
-            agent_bin,
-        })
+        Ok(Self { agents, agent_bin })
     }
 
     /// How many agents we manage.
@@ -191,7 +199,10 @@ async fn spawn_and_supervise(
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let _ = tx_out
-                        .send(AgentEvent::Stdout { name: n_out.clone(), line })
+                        .send(AgentEvent::Stdout {
+                            name: n_out.clone(),
+                            line,
+                        })
                         .await;
                 }
             });
@@ -317,9 +328,7 @@ allowed = ["read_file"]
             minimal_toml("Designer"),
         )
         .unwrap();
-        assert!(
-            ProcessManager::load(mismatch_dir.path(), PathBuf::from("council-agent")).is_err()
-        );
+        assert!(ProcessManager::load(mismatch_dir.path(), PathBuf::from("council-agent")).is_err());
     }
 
     #[test]
@@ -354,9 +363,16 @@ allowed = ["read_file"]
             let sbx = spec
                 .effective_sandbox()
                 .unwrap_or_else(|| panic!("expected enabled sandbox on {sandboxed}"));
-            assert_eq!(sbx.network, council_core::SandboxNetwork::None);
+            // Bridge networking: these agents install dependencies, which
+            // needs the registry. The image keeps the root filesystem
+            // read-only and the sandbox never falls back to the host.
+            assert_eq!(sbx.network, council_core::SandboxNetwork::Bridge);
             assert!(sbx.read_only_root);
             assert!(!sbx.allow_host_fallback);
+            assert_eq!(
+                sbx.image, "council-dev-sandbox:latest",
+                "the sandboxed agents share one image so they can install deps"
+            );
         }
 
         for non_executing in ["planner", "market_researcher", "prd_planner", "architect"] {

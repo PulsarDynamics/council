@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod board_store;
 pub mod bus;
+pub mod config;
 pub mod control;
 pub mod error;
 pub mod event;
@@ -16,13 +17,9 @@ pub mod task;
 pub mod tool;
 pub mod workflow;
 
-pub use agent::{
-    AgentSpec, ModelConfig, PromptConfig, SandboxConfig, SandboxNetwork, ToolsConfig,
-};
+pub use agent::{AgentSpec, ModelConfig, PromptConfig, SandboxConfig, SandboxNetwork, ToolsConfig};
 pub use board_store::{BoardError, BoardStore};
-pub use bus::{
-    channels, EventEnvelope, EVENTS_CHANNEL, TASKS_COMMANDS_CHANNEL,
-};
+pub use bus::{channels, EventEnvelope, EVENTS_CHANNEL, TASKS_COMMANDS_CHANNEL};
 pub use control::{ControlEnvelope, ControlEvent, CONTROL_CHANNEL};
 pub use error::{CoreError, Result};
 pub use event::{AgentLifecycle, Event, EventId, EventKind, FileChangeKind};
@@ -36,6 +33,6 @@ pub use task::{
 pub use tool::{Tool, ToolContext, ToolOutput};
 pub use workflow::{
     ArtifactKind, BugfixTarget, CompanyState, EngineeringState, InterruptKind, PrdStatus,
-    QaEscalationAction, ResumeDecision, WorkflowCommand, WorkflowCommandEnvelope, WorkflowStage,
-    WorkflowStatus, WORKFLOW_COMMANDS_CHANNEL,
+    QaEscalationAction, QaOutcome, ResumeDecision, WorkflowCommand, WorkflowCommandEnvelope,
+    WorkflowStage, WorkflowStatus, WORKFLOW_COMMANDS_CHANNEL,
 };

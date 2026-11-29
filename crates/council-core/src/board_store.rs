@@ -88,22 +88,47 @@ impl BoardStore {
                 created_by,
                 depends_on,
                 metadata,
-            } => Self::create(&mut conn, session_id, title, description, created_by, depends_on, metadata).await,
-            TaskCommand::ClaimTask { session_id, task_id, agent } => {
-                Self::claim(&mut conn, session_id, task_id, &agent).await
+            } => {
+                Self::create(
+                    &mut conn,
+                    session_id,
+                    title,
+                    description,
+                    created_by,
+                    depends_on,
+                    metadata,
+                )
+                .await
             }
-            TaskCommand::UpdateTask { session_id, task_id, agent: _, patch } => {
-                Self::update(&mut conn, session_id, task_id, patch).await
-            }
-            TaskCommand::CompleteTask { session_id, task_id, agent, output } => {
-                Self::complete(&mut conn, session_id, task_id, &agent, output).await
-            }
-            TaskCommand::FailTask { session_id, task_id, agent, error } => {
-                Self::fail(&mut conn, session_id, task_id, &agent, error).await
-            }
-            TaskCommand::CancelTask { session_id, task_id, agent, reason } => {
-                Self::cancel(&mut conn, session_id, task_id, &agent, reason).await
-            }
+            TaskCommand::ClaimTask {
+                session_id,
+                task_id,
+                agent,
+            } => Self::claim(&mut conn, session_id, task_id, &agent).await,
+            TaskCommand::UpdateTask {
+                session_id,
+                task_id,
+                agent: _,
+                patch,
+            } => Self::update(&mut conn, session_id, task_id, patch).await,
+            TaskCommand::CompleteTask {
+                session_id,
+                task_id,
+                agent,
+                output,
+            } => Self::complete(&mut conn, session_id, task_id, &agent, output).await,
+            TaskCommand::FailTask {
+                session_id,
+                task_id,
+                agent,
+                error,
+            } => Self::fail(&mut conn, session_id, task_id, &agent, error).await,
+            TaskCommand::CancelTask {
+                session_id,
+                task_id,
+                agent,
+                reason,
+            } => Self::cancel(&mut conn, session_id, task_id, &agent, reason).await,
         }
     }
 
@@ -137,7 +162,9 @@ impl BoardStore {
         };
         let mut out = Vec::with_capacity(ids.len());
         for id_s in ids {
-            let Ok(id) = Uuid::parse_str(&id_s) else { continue };
+            let Ok(id) = Uuid::parse_str(&id_s) else {
+                continue;
+            };
             if let Some(t) = Self::get(self, session_id, id).await? {
                 out.push(t);
             }
@@ -176,9 +203,7 @@ impl BoardStore {
         };
         write_task(conn, &task).await?;
         // Bump task_count on the session meta hash (best-effort; ignore failure).
-        let _: Result<i64, _> = conn
-            .hincr(key_meta(session_id), "task_count", 1)
-            .await;
+        let _: Result<i64, _> = conn.hincr(key_meta(session_id), "task_count", 1).await;
         Ok(task)
     }
 
@@ -199,7 +224,10 @@ impl BoardStore {
         }
         let current = deserialize_task(map)?;
         if current.status != TaskStatus::Pending {
-            return Err(BoardError::NotTransitionable { task: task_id, status: current.status });
+            return Err(BoardError::NotTransitionable {
+                task: task_id,
+                status: current.status,
+            });
         }
         for dep in &current.depends_on {
             let dep_key = key_task_hash(session_id, *dep);
@@ -264,10 +292,16 @@ impl BoardStore {
         let mut moves: Vec<(TaskStatus, TaskStatus)> = Vec::new();
         if let Some(s) = patch.status {
             if s.is_terminal() {
-                return Err(BoardError::NotTransitionable { task: task_id, status: s });
+                return Err(BoardError::NotTransitionable {
+                    task: task_id,
+                    status: s,
+                });
             }
             if !matches!(s, TaskStatus::Claimed | TaskStatus::InProgress) {
-                return Err(BoardError::NotTransitionable { task: task_id, status: s });
+                return Err(BoardError::NotTransitionable {
+                    task: task_id,
+                    status: s,
+                });
             }
             moves.push((task.status, s));
             task.status = s;
@@ -365,16 +399,23 @@ impl BoardStore {
             });
         }
         if current.status.is_terminal() {
-            return Err(BoardError::NotTransitionable { task: task_id, status: current.status });
+            return Err(BoardError::NotTransitionable {
+                task: task_id,
+                status: current.status,
+            });
         }
         let now = Utc::now();
         let from_set = key_tasks_status(session_id, current.status);
         let to_set = key_tasks_status(session_id, TaskStatus::Failed);
         let _: () = conn.srem(&from_set, task_id.to_string()).await?;
         let _: () = conn.sadd(&to_set, task_id.to_string()).await?;
-        let _: () = conn.hset(&key, "status", TaskStatus::Failed.as_str()).await?;
+        let _: () = conn
+            .hset(&key, "status", TaskStatus::Failed.as_str())
+            .await?;
         let _: () = conn.hset(&key, "error", error.as_str()).await?;
-        let _: () = conn.hset(&key, "updated_at", now.to_rfc3339().as_str()).await?;
+        let _: () = conn
+            .hset(&key, "updated_at", now.to_rfc3339().as_str())
+            .await?;
         let map: HashMap<String, String> = conn.hgetall(&key).await?;
         deserialize_task(map)
     }
@@ -393,17 +434,24 @@ impl BoardStore {
         }
         let current = deserialize_task(map)?;
         if current.status.is_terminal() {
-            return Err(BoardError::NotTransitionable { task: task_id, status: current.status });
+            return Err(BoardError::NotTransitionable {
+                task: task_id,
+                status: current.status,
+            });
         }
         let from_set = key_tasks_status(session_id, current.status);
         let to_set = key_tasks_status(session_id, TaskStatus::Cancelled);
         let now = Utc::now();
         let _: () = conn.srem(&from_set, task_id.to_string()).await?;
         let _: () = conn.sadd(&to_set, task_id.to_string()).await?;
-        let _: () = conn.hset(&key, "status", TaskStatus::Cancelled.as_str()).await?;
+        let _: () = conn
+            .hset(&key, "status", TaskStatus::Cancelled.as_str())
+            .await?;
         let _: () = conn.hset(&key, "error", reason.as_str()).await?;
         let _: () = conn.hset(&key, "cancelled_by", agent).await?;
-        let _: () = conn.hset(&key, "updated_at", now.to_rfc3339().as_str()).await?;
+        let _: () = conn
+            .hset(&key, "updated_at", now.to_rfc3339().as_str())
+            .await?;
         let map: HashMap<String, String> = conn.hgetall(&key).await?;
         deserialize_task(map)
     }
@@ -420,7 +468,10 @@ pub fn key_tasks_all(session_id: Uuid) -> String {
 }
 
 pub fn key_tasks_status(session_id: Uuid, status: TaskStatus) -> String {
-    format!("council:session:{session_id}:tasks:by_status:{}", status.as_str())
+    format!(
+        "council:session:{session_id}:tasks:by_status:{}",
+        status.as_str()
+    )
 }
 
 pub fn key_meta(session_id: Uuid) -> String {
@@ -429,10 +480,7 @@ pub fn key_meta(session_id: Uuid) -> String {
 
 // ---------------- serialization helpers ----------------
 
-async fn write_task(
-    conn: &mut ConnectionManager,
-    task: &Task,
-) -> Result<(), BoardError> {
+async fn write_task(conn: &mut ConnectionManager, task: &Task) -> Result<(), BoardError> {
     let key = key_task_hash(task.session_id, task.id);
     let fields = serialize_task_partial(task);
     let _: () = conn.hset_multiple(&key, &fields).await?;
@@ -478,7 +526,10 @@ fn serialize_task_partial(task: &Task) -> Vec<(&'static str, String)> {
         fields.push(("completed_at", t.to_rfc3339()));
     }
     if let Some(o) = &task.output {
-        fields.push(("output_json", serde_json::to_string(o).unwrap_or_else(|_| "null".into())));
+        fields.push((
+            "output_json",
+            serde_json::to_string(o).unwrap_or_else(|_| "null".into()),
+        ));
     }
     if let Some(e) = &task.error {
         fields.push(("error", e.clone()));
@@ -516,8 +567,7 @@ struct HashRow {
 
 fn deserialize_task(map: HashMap<String, String>) -> Result<Task, BoardError> {
     let row: HashRow = deserialize_from_map(&map)?;
-    let id = Uuid::parse_str(&row.id)
-        .map_err(|e| BoardError::Redis(format!("bad id: {e}")))?;
+    let id = Uuid::parse_str(&row.id).map_err(|e| BoardError::Redis(format!("bad id: {e}")))?;
     let session_id = Uuid::parse_str(&row.session_id)
         .map_err(|e| BoardError::Redis(format!("bad session_id: {e}")))?;
     let status = TaskStatus::parse(&row.status)
@@ -650,7 +700,10 @@ mod tests {
             key_task_hash(sid, tid),
             "council:session:00000000-0000-0000-0000-000000000000:task:00000000-0000-0000-0000-000000000000"
         );
-        assert_eq!(key_tasks_all(sid), "council:session:00000000-0000-0000-0000-000000000000:tasks:all");
+        assert_eq!(
+            key_tasks_all(sid),
+            "council:session:00000000-0000-0000-0000-000000000000:tasks:all"
+        );
         assert_eq!(
             key_tasks_status(sid, TaskStatus::Pending),
             "council:session:00000000-0000-0000-0000-000000000000:tasks:by_status:pending"
