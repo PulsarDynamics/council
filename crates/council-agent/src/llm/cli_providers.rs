@@ -192,6 +192,37 @@ pub fn extract_cli_tool_calls(raw: &str) -> (Option<String>, Vec<ToolCall>) {
     (content, tool_calls)
 }
 
+/// Escape control characters that appear raw inside JSON string literals.
+fn escape_raw_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_string && !escaped && (ch as u32) < 0x20 {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                other => out.push_str(&format!("\\u{:04x}", other as u32)),
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn parse_one_tool_call_json(raw_block: &str, index: usize) -> Option<ToolCall> {
     let trimmed = raw_block
         .trim()
@@ -199,7 +230,22 @@ fn parse_one_tool_call_json(raw_block: &str, index: usize) -> Option<ToolCall> {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        // Models routinely put literal newlines in long string arguments
+        // (e.g. a Markdown report); that is invalid JSON but unambiguous.
+        Err(first_err) => match serde_json::from_str(&escape_raw_control_chars(trimmed)) {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::warn!(
+                    block_bytes = trimmed.len(),
+                    error = %first_err,
+                    "dropping <tool_call> block: JSON failed to parse"
+                );
+                return None;
+            }
+        },
+    };
     let name = val.get("name")?.as_str()?.trim().to_string();
     if name.is_empty() {
         return None;
@@ -209,7 +255,13 @@ fn parse_one_tool_call_json(raw_block: &str, index: usize) -> Option<ToolCall> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("cli_call_{}_{}", index + 1, &Uuid::new_v4().simple().to_string()[..8]));
+        .unwrap_or_else(|| {
+            format!(
+                "cli_call_{}_{}",
+                index + 1,
+                &Uuid::new_v4().simple().to_string()[..8]
+            )
+        });
     let arguments = val
         .get("arguments")
         .or_else(|| val.get("args"))
@@ -255,11 +307,12 @@ impl ClaudeCliProvider {
     /// Construct with a custom binary path (from `providers.toml` `base_url`).
     pub fn with_bin(bin_path: impl Into<String>) -> Self {
         let raw = bin_path.into();
-        let bin = if raw.trim().is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
-            "claude".to_string()
-        } else {
-            raw.trim().to_string()
-        };
+        let bin =
+            if raw.trim().is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
+                "claude".to_string()
+            } else {
+                raw.trim().to_string()
+            };
         Self {
             name: "claude-cli".into(),
             default_model: DEFAULT_CLAUDE_CLI_MODEL.into(),
@@ -362,7 +415,10 @@ pub fn parse_claude_stream_line(line: &str) -> Vec<CliStreamEvent> {
             }
         }
         "result" => {
-            let is_err = val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
+            let is_err = val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
                 || val.get("subtype").and_then(|v| v.as_str()) == Some("error");
             let res_text = val
                 .get("result")
@@ -642,11 +698,12 @@ impl CodexCliProvider {
     /// Construct with a custom binary path (from `providers.toml` `base_url`).
     pub fn with_bin(bin_path: impl Into<String>) -> Self {
         let raw = bin_path.into();
-        let bin = if raw.trim().is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
-            "codex".to_string()
-        } else {
-            raw.trim().to_string()
-        };
+        let bin =
+            if raw.trim().is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
+                "codex".to_string()
+            } else {
+                raw.trim().to_string()
+            };
         Self {
             name: "codex-cli".into(),
             default_model: DEFAULT_CODEX_CLI_MODEL.into(),
@@ -964,6 +1021,27 @@ mod tests {
     use futures::StreamExt;
 
     #[test]
+    fn extract_cli_tool_calls_repairs_raw_newlines_inside_json_strings() {
+        // Literal newline/tab inside the string value: invalid JSON that
+        // previously dropped the whole call (and the agent's long report).
+        let raw = "<tool_call>\n{\"name\": \"artifact_write\", \"arguments\": {\"title\": \"R\", \"content_md\": \"# Başlık\n\n- madde\t1 \\\"alıntı\\\"\"}}\n</tool_call>";
+        let (_, calls) = extract_cli_tool_calls(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "artifact_write");
+        assert_eq!(
+            calls[0].arguments["content_md"],
+            "# Başlık\n\n- madde\t1 \"alıntı\""
+        );
+    }
+
+    #[test]
+    fn extract_cli_tool_calls_still_drops_unrecoverable_json() {
+        let raw = "<tool_call>\n{\"name\": \"artifact_write\", \"arguments\": {\"content_md\": \"unterminated\n</tool_call>";
+        let (_, calls) = extract_cli_tool_calls(raw);
+        assert!(calls.is_empty());
+    }
+
+    #[test]
     fn extract_cli_tool_calls_parses_single_and_multiple_xml_blocks() {
         let raw = r#"Let me read the file and check git status.
 <tool_call>
@@ -974,7 +1052,10 @@ mod tests {
 </tool_call>"#;
 
         let (prose, calls) = extract_cli_tool_calls(raw);
-        assert_eq!(prose.as_deref(), Some("Let me read the file and check git status."));
+        assert_eq!(
+            prose.as_deref(),
+            Some("Let me read the file and check git status.")
+        );
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "Cargo.toml");
@@ -1005,7 +1086,8 @@ mod tests {
             vec![CliStreamEvent::Snapshot("Done!".into())]
         );
 
-        let codex_turn = r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":35}}"#;
+        let codex_turn =
+            r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":35}}"#;
         assert_eq!(
             parse_codex_stream_line(codex_turn),
             vec![CliStreamEvent::Usage(120, 35)]
@@ -1093,7 +1175,9 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":80,"output_token
         while let Some(c) = stream.next().await {
             chunks.push(c.unwrap());
         }
-        assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Text(t) if t == "All checks passed.")));
+        assert!(chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Text(t) if t == "All checks passed.")));
         assert!(chunks.iter().any(|c| matches!(
             c,
             StreamChunk::Done {

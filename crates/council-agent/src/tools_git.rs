@@ -33,11 +33,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// strings, applies a timeout, returns the raw outcome as a JSON object.
 /// `truncate` (when set) caps `stdout` at the given byte count and flips
 /// the `truncated` flag.
-async fn run_git(
-    path: &str,
-    args: &[&str],
-    truncate: Option<usize>,
-) -> ToolOutput {
+async fn run_git(path: &str, args: &[&str], truncate: Option<usize>) -> ToolOutput {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(path)
@@ -50,10 +46,7 @@ async fn run_git(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let (out_buf, err_buf) = tokio::join!(
-        drain(stdout),
-        drain(stderr),
-    );
+    let (out_buf, err_buf) = tokio::join!(drain(stdout), drain(stderr),);
 
     let res = tokio::time::timeout(GIT_TIMEOUT, child.wait()).await;
     let code = match res {
@@ -230,10 +223,7 @@ impl Tool for GitLogTool {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let path = resolve_git_repo_path(&args, ctx)?;
-        let max = args
-            .get("max_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(10);
+        let max = args.get("max_count").and_then(|v| v.as_u64()).unwrap_or(10);
         // Clamp to a sane upper bound so a runaway LLM can't ask for
         // 10^18 commits and OOM us.
         let max = max.min(10_000);
@@ -597,7 +587,10 @@ mod tests {
             .expect("execute should not error; non-zero exit is the signal");
         assert_ne!(out["exit_code"], json!(0));
         assert!(
-            out["stderr"].as_str().unwrap().contains("not a git repository"),
+            out["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("not a git repository"),
             "expected stderr to mention 'not a git repository', got: {:?}",
             out["stderr"]
         );
@@ -635,7 +628,10 @@ mod tests {
             .expect("execute");
         assert_eq!(out["exit_code"], json!(0));
         let s = out["stdout"].as_str().unwrap();
-        assert!(s.contains("+first"), "expected staged diff to contain +first, got: {s}");
+        assert!(
+            s.contains("+first"),
+            "expected staged diff to contain +first, got: {s}"
+        );
     }
 
     #[tokio::test]
@@ -658,9 +654,17 @@ mod tests {
         assert_eq!(out["exit_code"], json!(0));
         assert_eq!(out["truncated"], json!(true));
         let s = out["stdout"].as_str().unwrap();
-        assert!(s.contains("[truncated:"), "expected truncation banner, got tail: {}", &s[s.len().saturating_sub(200)..]);
+        assert!(
+            s.contains("[truncated:"),
+            "expected truncation banner, got tail: {}",
+            &s[s.len().saturating_sub(200)..]
+        );
         // Output should be capped near the limit, not the full ~64 KiB.
-        assert!(s.len() < 64 * 1024 + 1024, "truncated size too large: {}", s.len());
+        assert!(
+            s.len() < 64 * 1024 + 1024,
+            "truncated size too large: {}",
+            s.len()
+        );
     }
 
     #[tokio::test]
@@ -682,9 +686,13 @@ mod tests {
         // Add 5 empty commits so the log has 6 entries total.
         for i in 0..5 {
             run_cli(&[
-                "-C", &path,
-                "commit", "--allow-empty", "-q",
-                "-m", &format!("commit {i}"),
+                "-C",
+                &path,
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                &format!("commit {i}"),
             ]);
         }
         let tool = GitLogTool;
@@ -722,7 +730,10 @@ mod tests {
             .await
             .expect("log");
         let log_str = log["stdout"].as_str().unwrap();
-        assert!(log_str.contains("add c.txt"), "log should mention the new commit, got: {log_str}");
+        assert!(
+            log_str.contains("add c.txt"),
+            "log should mention the new commit, got: {log_str}"
+        );
     }
 
     #[tokio::test]
@@ -742,7 +753,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(hooks.join("pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(
+                hooks.join("pre-commit"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
         }
         write_file(dir.path(), "d.txt", "x\n");
 
@@ -759,7 +774,11 @@ mod tests {
             )
             .await
             .expect("execute");
-        assert_ne!(out["exit_code"], json!(0), "hook should have blocked the commit");
+        assert_ne!(
+            out["exit_code"],
+            json!(0),
+            "hook should have blocked the commit"
+        );
 
         // With no_verify: commit goes through despite the failing hook.
         let out2 = tool
@@ -774,7 +793,12 @@ mod tests {
             )
             .await
             .expect("execute");
-        assert_eq!(out2["exit_code"], json!(0), "no_verify should have bypassed the hook; stderr was: {}", out2["stderr"]);
+        assert_eq!(
+            out2["exit_code"],
+            json!(0),
+            "no_verify should have bypassed the hook; stderr was: {}",
+            out2["stderr"]
+        );
     }
 
     #[tokio::test]
@@ -792,7 +816,10 @@ mod tests {
             )
             .await
             .expect_err("empty paths should be rejected");
-        assert!(err.contains("paths"), "error should mention 'paths', got: {err}");
+        assert!(
+            err.contains("paths"),
+            "error should mention 'paths', got: {err}"
+        );
     }
 
     #[tokio::test]
@@ -826,10 +853,7 @@ mod tests {
         run_cli(&["-C", &path, "checkout", "main"]);
 
         let out = GitMergeTool
-            .execute(
-                json!({ "path": path, "branch": "feature/backend" }),
-                &ctx(),
-            )
+            .execute(json!({ "path": path, "branch": "feature/backend" }), &ctx())
             .await
             .expect("git_merge");
         assert_eq!(out["merged"], json!(true));
@@ -909,10 +933,7 @@ mod tests {
 
         // Passing an escaping repo path fails.
         let escaped_status = GitStatusTool
-            .execute(
-                json!({ "path": outer.path().to_str().unwrap() }),
-                &jailed,
-            )
+            .execute(json!({ "path": outer.path().to_str().unwrap() }), &jailed)
             .await
             .expect_err("escaping path must fail");
         assert!(escaped_status.contains("escapes workspace_root"));

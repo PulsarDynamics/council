@@ -18,11 +18,9 @@ use council_core::{
     ControlEnvelope, ControlEvent, Event, EventEnvelope, EventKind, ProviderConfig, ProviderKind,
     SessionId,
 };
-use serde_json::json;
 use tokio::time::interval;
 use tracing::{info, warn};
 
-use crate::llm::agent_loop::MAX_ITERATIONS;
 use crate::llm::{ChatMessage, ChatRole, CompletionRequest, LlmError, LlmProvider};
 use crate::session::SessionMap;
 use crate::tools::Publisher;
@@ -187,8 +185,7 @@ pub async fn perform_swap(
             }
         };
         let truncated = if body.len() > PER_FILE_CAP {
-            let mut t = body;
-            t.truncate(PER_FILE_CAP);
+            let mut t = crate::text::truncate_at_boundary(&body, PER_FILE_CAP).to_string();
             t.push_str("\n…(truncated)");
             t
         } else {
@@ -236,7 +233,7 @@ pub async fn perform_swap(
             );
             let mut fallback = dump.clone();
             if fallback.len() > 8_000 {
-                fallback.truncate(8_000);
+                fallback = crate::text::truncate_at_boundary(&dump, 8_000).to_string();
                 fallback.push_str("\n…(truncated)");
             }
             fallback
@@ -257,7 +254,11 @@ pub async fn perform_swap(
              shortly.",
             deps.provider.name(),
             summary_text,
-            if file_block.is_empty() { "(no files touched yet)".to_string() } else { file_block.clone() }
+            if file_block.is_empty() {
+                "(no files touched yet)".to_string()
+            } else {
+                file_block.clone()
+            }
         ),
         tool_call_id: None,
         tool_calls: None,
@@ -341,13 +342,8 @@ pub async fn handle_control(
                 session_id,
                 agent_name: ctx.agent_name,
             };
-            let new_history = perform_swap(
-                &deps,
-                new_model.clone(),
-                provider.clone(),
-                reason.clone(),
-            )
-            .await?;
+            let new_history =
+                perform_swap(&deps, new_model.clone(), provider.clone(), reason.clone()).await?;
             Ok(Some(SwapOutcome {
                 new_provider,
                 new_model,
@@ -404,10 +400,7 @@ pub async fn handle_control(
                     Event::new(
                         *session_id,
                         EventKind::System {
-                            message: format!(
-                                "[{}] cancel requested: {reason}",
-                                ctx.agent_name
-                            ),
+                            message: format!("[{}] cancel requested: {reason}", ctx.agent_name),
                         },
                     ),
                 ))
@@ -435,14 +428,9 @@ async fn pick_recent_session(sessions: &SessionMap) -> SessionId {
 /// first (so the file-watcher reload is visible immediately), then falls
 /// through to built-ins. Synchronous — the state lock is held for
 /// microseconds.
-pub fn lookup_provider_with(
-    state: &ProvidersState,
-    name: &str,
-) -> Option<Arc<dyn LlmProvider>> {
+pub fn lookup_provider_with(state: &ProvidersState, name: &str) -> Option<Arc<dyn LlmProvider>> {
     use crate::llm::cli_providers::{ClaudeCliProvider, CodexCliProvider};
-    use crate::llm::providers::{
-        AnthropicProvider, OpenAiChatProvider, OpenAiResponsesProvider,
-    };
+    use crate::llm::providers::{AnthropicProvider, OpenAiChatProvider, OpenAiResponsesProvider};
     // 1. Custom from the in-memory state (kept fresh by notify) takes precedence if defined.
     let snapshot = state.snapshot();
     if let Some(entry) = snapshot.into_iter().find(|c| c.name == name) {
@@ -451,7 +439,10 @@ pub fn lookup_provider_with(
             std::env::set_var(format!("COUNCIL_PROVIDER_{upper}_API_KEY"), &entry.api_key);
         }
         if !entry.base_url.is_empty() {
-            std::env::set_var(format!("COUNCIL_PROVIDER_{upper}_BASE_URL"), &entry.base_url);
+            std::env::set_var(
+                format!("COUNCIL_PROVIDER_{upper}_BASE_URL"),
+                &entry.base_url,
+            );
         }
         let provider: Arc<dyn LlmProvider> = match entry.kind {
             ProviderKind::AnthropicMessages => {
@@ -486,10 +477,4 @@ pub fn lookup_provider_with(
         return Some(Arc::new(CodexCliProvider::new()));
     }
     None
-}
-
-#[allow(dead_code)]
-fn _silence_max_iterations() {
-    let _ = MAX_ITERATIONS;
-    let _ = json!({});
 }

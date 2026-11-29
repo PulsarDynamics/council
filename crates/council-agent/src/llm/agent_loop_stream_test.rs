@@ -49,7 +49,9 @@ struct RecordingBus {
 
 impl RecordingBus {
     fn new() -> Self {
-        Self { events: Mutex::new(Vec::new()) }
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
     }
 }
 
@@ -197,7 +199,15 @@ async fn agent_loop_emits_deltas_then_final_message_via_stream() {
             content: "say hello".into(),
         },
     );
-    loop_.run_once(&trigger, &bus, &tokio::sync::Notify::new(), &SessionMap::new()).await.expect("loop ok");
+    loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await
+        .expect("loop ok");
 
     // 6. Inspect what the loop published.
     let events = bus.events.lock().unwrap().clone();
@@ -325,12 +335,21 @@ async fn agent_loop_does_not_emit_message_event_when_response_is_tool_only() {
     let bus = RecordingBus::new();
     let trigger = Event::new(
         uuid::Uuid::new_v4(),
-        EventKind::UserMessage { content: "call a tool".into() },
+        EventKind::UserMessage {
+            content: "call a tool".into(),
+        },
     );
     // We expect this to return Ok even with empty tools — the agent
     // records the turn and ends. (In a real run with tools available,
     // it would call the tool and then either continue or EndTurn.)
-    let result = loop_.run_once(&trigger, &bus, &tokio::sync::Notify::new(), &SessionMap::new()).await;
+    let result = loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await;
     if let Err(ref e) = result {
         // Print the captured error events for debugging the failure
         // path — the second iteration's mock SSE body might not
@@ -345,7 +364,10 @@ async fn agent_loop_does_not_emit_message_event_when_response_is_tool_only() {
             }
         }
     }
-    assert!(result.is_ok(), "loop should handle tool-only response: {result:?}");
+    assert!(
+        result.is_ok(),
+        "loop should handle tool-only response: {result:?}"
+    );
 
     // 0 AgentMessage deltas, 0 AgentMessage, at least 1 LlmCall.
     // (The loop iterates to MAX_ITERATIONS because the unknown tool
@@ -366,7 +388,10 @@ async fn agent_loop_does_not_emit_message_event_when_response_is_tool_only() {
         .count();
     assert_eq!(delta_count, 0, "no text → no deltas");
     assert_eq!(msg_count, 0, "no text → no AgentMessage");
-    assert!(llm_count >= 1, "expected at least one LlmCall (got {llm_count})");
+    assert!(
+        llm_count >= 1,
+        "expected at least one LlmCall (got {llm_count})"
+    );
 }
 
 #[tokio::test]
@@ -409,15 +434,21 @@ async fn agent_loop_aborts_mid_stream_when_cancel_is_signalled() {
             Ok(())
         }
     }
-    let bus = SharedBus { events: events.clone() };
+    let bus = SharedBus {
+        events: events.clone(),
+    };
     let trigger = Event::new(
         uuid::Uuid::new_v4(),
-        EventKind::UserMessage { content: "long task".into() },
+        EventKind::UserMessage {
+            content: "long task".into(),
+        },
     );
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
     let cancel_clone = cancel.clone();
     let handle = tokio::spawn(async move {
-        loop_.run_once(&trigger, &bus, &cancel_clone, &SessionMap::new()).await
+        loop_
+            .run_once(&trigger, &bus, &cancel_clone, &SessionMap::new())
+            .await
     });
     // Give the agent time to enter `stream.next().await`, then cancel.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -481,16 +512,22 @@ async fn agent_loop_aborts_between_iterations_when_cancel_precedes_run() {
             Ok(())
         }
     }
-    let bus = SharedBus { events: events.clone() };
+    let bus = SharedBus {
+        events: events.clone(),
+    };
     let trigger = Event::new(
         uuid::Uuid::new_v4(),
-        EventKind::UserMessage { content: "shouldn't even start".into() },
+        EventKind::UserMessage {
+            content: "shouldn't even start".into(),
+        },
     );
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
     // Pre-cancel before the loop runs.
     cancel.notify_one();
 
-    let result = loop_.run_once(&trigger, &bus, &cancel, &SessionMap::new()).await;
+    let result = loop_
+        .run_once(&trigger, &bus, &cancel, &SessionMap::new())
+        .await;
     assert!(result.is_ok());
 
     let events = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -541,7 +578,12 @@ async fn agent_loop_renders_agent_message_handoff_and_template() {
         },
     );
     loop_
-        .run_once(&trigger, &bus, &tokio::sync::Notify::new(), &SessionMap::new())
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
         .await
         .expect("handoff loop ok");
 
@@ -583,7 +625,9 @@ async fn agent_loop_run_once_with_provider_uses_swapped_provider_and_model() {
         .await;
 
     let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(OpenAiChatProvider::with_base_url(default_server.uri())));
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(
+        default_server.uri(),
+    )));
 
     let spec = planner_spec();
     let loop_ = AgentLoop::from_spec(spec, registry, vec![]).unwrap();
@@ -757,5 +801,520 @@ async fn workflow_stage_assigned_populates_tool_context_project_and_run_id() {
             Some(run_id),
             Some(PathBuf::from("/tmp/worktree-be"))
         ))
+    );
+}
+/// Bus that records workflow commands alongside events.
+struct CommandRecordingBus {
+    events: Mutex<Vec<EventEnvelope>>,
+    commands: Mutex<Vec<council_core::WorkflowCommandEnvelope>>,
+}
+
+#[async_trait]
+impl crate::tools::Publisher for CommandRecordingBus {
+    async fn publish(&self, env: &EventEnvelope) -> anyhow::Result<()> {
+        self.events.lock().unwrap().push(env.clone());
+        Ok(())
+    }
+
+    async fn publish_workflow_command(
+        &self,
+        env: &council_core::WorkflowCommandEnvelope,
+    ) -> anyhow::Result<()> {
+        self.commands.lock().unwrap().push(env.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn stage_agent_that_never_calls_complete_stage_is_nudged_then_failed() {
+    // Regression: a stage agent whose turn ends without a (valid)
+    // `complete_stage` call used to return silently, leaving the run
+    // `running` forever. It must be re-prompted, then fail the stage.
+    let _env = acquire_env_lock().await;
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sample_two_delta_stream()),
+        )
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+    let loop_ = AgentLoop::from_spec(planner_spec(), registry, vec![]).unwrap();
+    let bus = CommandRecordingBus {
+        events: Mutex::new(Vec::new()),
+        commands: Mutex::new(Vec::new()),
+    };
+    let run_id = uuid::Uuid::new_v4();
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::WorkflowStageAssigned {
+            run_id,
+            project_id: uuid::Uuid::new_v4(),
+            stage: council_core::WorkflowStage::MarketResearch,
+            input: json!({ "idea": "CRM" }),
+        },
+    );
+
+    loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await
+        .expect("loop returns Ok after failing the stage");
+
+    let events = bus.events.lock().unwrap().clone();
+    let llm_calls = events
+        .iter()
+        .filter(|e| matches!(e.event.kind, EventKind::LlmCall { .. }))
+        .count();
+    assert_eq!(llm_calls, 3, "initial turn + 2 nudges");
+
+    let commands = bus.commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1, "exactly one FailStage command");
+    match &commands[0].command {
+        council_core::WorkflowCommand::FailStage {
+            run_id: got, stage, ..
+        } => {
+            assert_eq!(*got, run_id);
+            assert_eq!(*stage, council_core::WorkflowStage::MarketResearch);
+        }
+        other => panic!("expected FailStage, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_stage_agent_ending_turn_is_not_nudged() {
+    let _env = acquire_env_lock().await;
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sample_two_delta_stream()),
+        )
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+    let loop_ = AgentLoop::from_spec(planner_spec(), registry, vec![]).unwrap();
+    let bus = CommandRecordingBus {
+        events: Mutex::new(Vec::new()),
+        commands: Mutex::new(Vec::new()),
+    };
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::UserMessage {
+            content: "hi".into(),
+        },
+    );
+    loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let llm_calls = bus
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.event.kind, EventKind::LlmCall { .. }))
+        .count();
+    assert_eq!(llm_calls, 1);
+    assert!(bus.commands.lock().unwrap().is_empty());
+}
+
+/// Sets the iteration budget for one test and always restores the defaults,
+/// even when an assertion panics. Hold the env lock while it is alive.
+struct BudgetEnv;
+
+impl BudgetEnv {
+    fn set(window: usize, extensions: usize) -> Self {
+        std::env::set_var("COUNCIL_MAX_ITERATIONS", window.to_string());
+        std::env::set_var("COUNCIL_MAX_BUDGET_EXTENSIONS", extensions.to_string());
+        Self
+    }
+}
+
+impl Drop for BudgetEnv {
+    fn drop(&mut self) {
+        std::env::remove_var("COUNCIL_MAX_ITERATIONS");
+        std::env::remove_var("COUNCIL_MAX_BUDGET_EXTENSIONS");
+    }
+}
+
+/// Build a wiremock SSE body that always answers with one tool call.
+fn always_tool_call_body() -> String {
+    tool_call_body("no_such_tool")
+}
+
+/// Build a wiremock SSE body that answers with one call to `tool`.
+fn tool_call_body(tool: &str) -> String {
+    let chunks = vec![json!({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": tool, "arguments": "{}" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })];
+    let mut s = String::new();
+    for c in chunks {
+        s.push_str(&format!("data: {}\n\n", c));
+    }
+    s.push_str("data: [DONE]\n\n");
+    s
+}
+
+#[tokio::test]
+async fn stage_agent_that_exhausts_the_iteration_budget_fails_the_stage() {
+    // Regression: an agent that keeps making tool calls burns the whole
+    // iteration budget and falls out of the loop. It never calls
+    // `complete_stage`, so the engine waited forever for a report that
+    // could not arrive and the run stayed `running`. Extended windows only
+    // move the ceiling; at the ceiling the stage must still be reported.
+    let _env = acquire_env_lock().await;
+    let _budget = BudgetEnv::set(4, 2);
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(always_tool_call_body()),
+        )
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+    let loop_ = AgentLoop::from_spec(planner_spec(), registry, vec![]).unwrap();
+    let bus = CommandRecordingBus {
+        events: Mutex::new(Vec::new()),
+        commands: Mutex::new(Vec::new()),
+    };
+    let run_id = uuid::Uuid::new_v4();
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::WorkflowStageAssigned {
+            run_id,
+            project_id: uuid::Uuid::new_v4(),
+            stage: council_core::WorkflowStage::BackendDev,
+            input: json!({ "idea": "CRM" }),
+        },
+    );
+
+    loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await
+        .expect("loop returns Ok after failing the stage");
+
+    let llm_calls = bus
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.event.kind, EventKind::LlmCall { .. }))
+        .count();
+    assert_eq!(
+        llm_calls, 12,
+        "a window of 4 extended twice is a ceiling of 12 rounds"
+    );
+
+    let commands = bus.commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1, "exactly one FailStage command");
+    match &commands[0].command {
+        council_core::WorkflowCommand::FailStage {
+            run_id: got,
+            stage,
+            error,
+            ..
+        } => {
+            assert_eq!(*got, run_id);
+            assert_eq!(*stage, council_core::WorkflowStage::BackendDev);
+            assert!(
+                error.contains("MAX_ITERATIONS"),
+                "error names the cause: {error}"
+            );
+        }
+        other => panic!("expected FailStage, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stage_agent_whose_provider_call_fails_fails_the_stage() {
+    // Regression: a provider error ended the agent's turn without a
+    // report. The engine was left waiting for a stage completion that
+    // could not arrive.
+    let _env = acquire_env_lock().await;
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+    let loop_ = AgentLoop::from_spec(planner_spec(), registry, vec![]).unwrap();
+    let bus = CommandRecordingBus {
+        events: Mutex::new(Vec::new()),
+        commands: Mutex::new(Vec::new()),
+    };
+    let run_id = uuid::Uuid::new_v4();
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::WorkflowStageAssigned {
+            run_id,
+            project_id: uuid::Uuid::new_v4(),
+            stage: council_core::WorkflowStage::FrontendDev,
+            input: json!({ "idea": "CRM" }),
+        },
+    );
+
+    let outcome = loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await;
+    assert!(
+        outcome.is_err(),
+        "the provider error surfaces to the caller"
+    );
+
+    let commands = bus.commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1, "exactly one FailStage command");
+    match &commands[0].command {
+        council_core::WorkflowCommand::FailStage {
+            run_id: got,
+            stage,
+            error,
+            ..
+        } => {
+            assert_eq!(*got, run_id);
+            assert_eq!(*stage, council_core::WorkflowStage::FrontendDev);
+            assert!(
+                error.contains("llm stream failed"),
+                "error names the cause: {error}"
+            );
+        }
+        other => panic!("expected FailStage, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stage_agent_is_told_to_wrap_up_before_its_budget_runs_out() {
+    // An agent that keeps making tool calls — fixing one more error,
+    // re-running one more check — never reaches `complete_stage`, and the
+    // stage dies with the budget instead of a report. The loop warns it
+    // before the budget is gone.
+    let _env = acquire_env_lock().await;
+    let _budget = BudgetEnv::set(6, 0);
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(always_tool_call_body()),
+        )
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+    let loop_ = AgentLoop::from_spec(planner_spec(), registry, vec![]).unwrap();
+    let bus = CommandRecordingBus {
+        events: Mutex::new(Vec::new()),
+        commands: Mutex::new(Vec::new()),
+    };
+    let run_id = uuid::Uuid::new_v4();
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::WorkflowStageAssigned {
+            run_id,
+            project_id: uuid::Uuid::new_v4(),
+            stage: council_core::WorkflowStage::FrontendDev,
+            input: json!({ "idea": "CRM" }),
+        },
+    );
+
+    loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await
+        .expect("loop returns Ok after failing the stage");
+
+    let events = bus.events.lock().unwrap().clone();
+    let wrap_up = events.iter().any(|e| match &e.event.kind {
+        EventKind::System { message } => message.contains("wrap up"),
+        _ => false,
+    });
+    assert!(wrap_up, "the agent was warned to wrap up");
+
+    let llm_calls = events
+        .iter()
+        .filter(|e| matches!(e.event.kind, EventKind::LlmCall { .. }))
+        .count();
+    assert_eq!(llm_calls, 6, "the configured budget was used");
+
+    let commands = bus.commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1, "exactly one FailStage command");
+}
+
+#[tokio::test]
+async fn stage_agent_that_needs_more_than_one_budget_window_is_not_failed() {
+    // The point of the soft window: an agent that is making progress but needs
+    // more rounds than the base budget must be left to finish, not wrapped up
+    // or failed. Here it spends 7 rounds on tool calls with a window of 3,
+    // then reports.
+    use council_core::{Tool, ToolContext, ToolOutput};
+
+    struct StubCompleteStage {
+        called: Arc<Mutex<bool>>,
+    }
+
+    #[async_trait]
+    impl Tool for StubCompleteStage {
+        fn name(&self) -> &str {
+            "complete_stage"
+        }
+        fn description(&self) -> &str {
+            "Report the stage."
+        }
+        fn schema(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolContext) -> ToolOutput {
+            *self.called.lock().unwrap() = true;
+            Ok(json!({ "submitted": true }))
+        }
+    }
+
+    let _env = acquire_env_lock().await;
+    let _budget = BudgetEnv::set(3, 4);
+    std::env::set_var("OPENAI_API_KEY", "sk-test");
+    let server = MockServer::start().await;
+    let sse = |body: String| {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(body)
+    };
+    // Mocks match in mount order: seven busy rounds, then the report, then
+    // a closing message once the stage is settled.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(sse(always_tool_call_body()))
+        .up_to_n_times(7)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(sse(tool_call_body("complete_stage")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(sse(sample_two_delta_stream()))
+        .mount(&server)
+        .await;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(OpenAiChatProvider::with_base_url(server.uri())));
+    let called = Arc::new(Mutex::new(false));
+    let loop_ = AgentLoop::from_spec(
+        planner_spec(),
+        registry,
+        vec![Arc::new(StubCompleteStage {
+            called: called.clone(),
+        })],
+    )
+    .unwrap();
+    let bus = CommandRecordingBus {
+        events: Mutex::new(Vec::new()),
+        commands: Mutex::new(Vec::new()),
+    };
+    let trigger = Event::new(
+        uuid::Uuid::new_v4(),
+        EventKind::WorkflowStageAssigned {
+            run_id: uuid::Uuid::new_v4(),
+            project_id: uuid::Uuid::new_v4(),
+            stage: council_core::WorkflowStage::BackendDev,
+            input: json!({ "idea": "CRM" }),
+        },
+    );
+
+    loop_
+        .run_once(
+            &trigger,
+            &bus,
+            &tokio::sync::Notify::new(),
+            &SessionMap::new(),
+        )
+        .await
+        .expect("a long stage that reports is a success");
+
+    assert!(*called.lock().unwrap(), "the agent got to report");
+    assert!(
+        bus.commands.lock().unwrap().is_empty(),
+        "running past the base budget must not fail the stage"
+    );
+
+    let events = bus.events.lock().unwrap().clone();
+    let system = |needle: &str| {
+        events.iter().any(|e| match &e.event.kind {
+            EventKind::System { message } => message.contains(needle),
+            _ => false,
+        })
+    };
+    assert!(
+        system("still working"),
+        "the operator is told the stage is alive"
+    );
+    assert!(
+        !system("wrap up"),
+        "an agent inside the extended budget is not told to wrap up"
     );
 }

@@ -21,7 +21,10 @@ impl AgentBus {
         let client = redis::Client::open(redis_url)
             .with_context(|| format!("invalid redis url: {redis_url}"))?;
         let mut pubsub = client.get_async_pubsub().await.context("redis PUBSUB")?;
-        pubsub.subscribe(EVENTS_CHANNEL).await.context("redis SUBSCRIBE")?;
+        pubsub
+            .subscribe(EVENTS_CHANNEL)
+            .await
+            .context("redis SUBSCRIBE")?;
         info!(channel = EVENTS_CHANNEL, "agent subscribed to events");
 
         // Pre-compute a fast lookup set.
@@ -46,7 +49,10 @@ impl AgentBus {
                             return None;
                         }
                     };
-                    if matches!(env.event.kind, council_core::EventKind::AgentMessageDelta { .. }) {
+                    if matches!(
+                        env.event.kind,
+                        council_core::EventKind::AgentMessageDelta { .. }
+                    ) {
                         return None;
                     }
                     if subs.contains(&env.channel) {

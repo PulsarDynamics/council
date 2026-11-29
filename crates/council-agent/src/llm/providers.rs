@@ -19,11 +19,40 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::{
-    sse::SseStream, ChatMessage, ChatRole, CompletionRequest, CompletionResponse,
-    CompletionStream, LlmError, LlmProvider, ProviderKind, StopReason, StreamChunk, ToolCall,
+    sse::SseStream, ChatMessage, ChatRole, CompletionRequest, CompletionResponse, CompletionStream,
+    LlmError, LlmProvider, ProviderKind, StopReason, StreamChunk, ToolCall,
 };
 
 const USER_AGENT: &str = concat!("council-agent/", env!("CARGO_PKG_VERSION"));
+
+/// How long a provider gets to accept the connection.
+const LLM_CONNECT_TIMEOUT_SECS: u64 = 30;
+
+/// How long a response may go completely silent before it is abandoned.
+///
+/// This is an *idle* limit, not a deadline. A reasoning model can think for
+/// minutes before its first byte, and a long answer streams for just as long;
+/// neither is a failure. A total request deadline cut those off mid-stream,
+/// the agent reported a failed stage, and the run died for being slow.
+const DEFAULT_LLM_READ_TIMEOUT_SECS: u64 = 600;
+
+/// Override for [`DEFAULT_LLM_READ_TIMEOUT_SECS`].
+const LLM_READ_TIMEOUT_ENV: &str = "COUNCIL_LLM_READ_TIMEOUT_SECS";
+
+/// Build the HTTP client every built-in provider talks through.
+fn build_http_client() -> Client {
+    let read_timeout_secs = std::env::var(LLM_READ_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_LLM_READ_TIMEOUT_SECS);
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(LLM_CONNECT_TIMEOUT_SECS))
+        .read_timeout(std::time::Duration::from_secs(read_timeout_secs))
+        .build()
+        .expect("reqwest client")
+}
 
 // =====================================================================
 // OpenAI Chat Completions
@@ -48,11 +77,7 @@ impl OpenAiChatProvider {
             name: "openai".into(),
             default_model: "gpt-5.5".into(),
             default_base_url: base_url.into(),
-            http: Client::builder()
-                .user_agent(USER_AGENT)
-                .timeout(std::time::Duration::from_secs(120))
-                .build()
-                .expect("reqwest client"),
+            http: build_http_client(),
         }
     }
 }
@@ -313,14 +338,17 @@ fn chat_message_to_openai(m: &ChatMessage) -> Value {
                 o["content"] = json!(m.content);
             }
             if let Some(calls) = &m.tool_calls {
-                o["tool_calls"] = json!(calls.iter().map(|c| json!({
-                    "id": c.id,
-                    "type": "function",
-                    "function": {
-                        "name": c.name,
-                        "arguments": c.arguments.to_string(),
-                    }
-                })).collect::<Vec<_>>());
+                o["tool_calls"] = json!(calls
+                    .iter()
+                    .map(|c| json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": c.arguments.to_string(),
+                        }
+                    }))
+                    .collect::<Vec<_>>());
             }
             o
         }
@@ -378,8 +406,8 @@ fn openai_chat_to_response(r: OpenAiChatResponse) -> CompletionResponse {
         content = c.message.content.filter(|s| !s.is_empty());
         if let Some(calls) = c.message.tool_calls {
             for call in calls {
-                let args: Value = serde_json::from_str(&call.function.arguments)
-                    .unwrap_or(Value::Null);
+                let args: Value =
+                    serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
                 tool_calls.push(ToolCall {
                     id: call.id,
                     name: call.function.name,
@@ -428,11 +456,7 @@ impl OpenAiResponsesProvider {
             name: "openai-responses".into(),
             default_model: "gpt-5.5".into(),
             default_base_url: base_url.into(),
-            http: Client::builder()
-                .user_agent(USER_AGENT)
-                .timeout(std::time::Duration::from_secs(120))
-                .build()
-                .expect("reqwest client"),
+            http: build_http_client(),
         }
     }
 }
@@ -459,15 +483,7 @@ impl LlmProvider for OpenAiResponsesProvider {
 
         // The Responses API uses an `input` array of message items. System
         // instructions go in `instructions`.
-        let mut input: Vec<Value> = Vec::new();
-        for m in &req.messages {
-            // Skip the "system" role here — it goes in `instructions` instead.
-            if matches!(m.role, ChatRole::System) {
-                continue;
-            }
-            let content = json!([{ "type": "input_text", "text": m.content }]);
-            input.push(json!({ "role": role_str(m.role), "content": content }));
-        }
+        let input = responses_input(&req.messages);
         let tools: Vec<Value> = req
             .tools
             .iter()
@@ -521,14 +537,7 @@ impl LlmProvider for OpenAiResponsesProvider {
             }
         };
 
-        let mut input: Vec<Value> = Vec::new();
-        for m in &req.messages {
-            if matches!(m.role, ChatRole::System) {
-                continue;
-            }
-            let content = json!([{ "type": "input_text", "text": m.content }]);
-            input.push(json!({ "role": role_str(m.role), "content": content }));
-        }
+        let input = responses_input(&req.messages);
         let tools: Vec<Value> = req
             .tools
             .iter()
@@ -570,11 +579,11 @@ impl LlmProvider for OpenAiResponsesProvider {
             }
 
             // State. Function-call tool calls stream as a sequence of
-            // `output_item.added` (call_id + name), then several
+            // `output_item.added` (item id + call id + name), then several
             // `function_call_arguments.delta` events, then
             // `function_call_arguments.done` (with the final JSON).
-            // We key by call_id since the Responses API gives each
-            // function_call its own id.
+            // We key by the *item* id: the argument events carry `item_id`,
+            // not `call_id`.
             let mut content_acc = String::new();
             let mut tool_calls_acc: HashMap<String, PartialResponsesToolCall> = HashMap::new();
             let mut prompt_tokens: u32 = 0;
@@ -606,6 +615,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                     "response.output_item.added" => {
                         if let Some(item) = parsed.get("item") {
                             if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                                let key = responses_item_key(item);
                                 let call_id = item
                                     .get("call_id")
                                     .and_then(|v| v.as_str())
@@ -616,27 +626,74 @@ impl LlmProvider for OpenAiResponsesProvider {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
-                                if !call_id.is_empty() {
+                                if !key.is_empty() {
                                     tool_calls_acc.insert(
-                                        call_id,
-                                        PartialResponsesToolCall { name, arguments: String::new() },
+                                        key,
+                                        PartialResponsesToolCall { call_id, name, arguments: String::new() },
                                     );
                                 }
                             }
                         }
                     }
                     "response.function_call_arguments.delta" => {
-                        let call_id = parsed
-                            .get("call_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
+                        let key = responses_event_key(&parsed);
                         let delta = parsed
                             .get("delta")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        if let Some(entry) = tool_calls_acc.get_mut(&call_id) {
+                        if let Some(entry) = tool_calls_acc.get_mut(&key) {
                             entry.arguments.push_str(delta);
+                        }
+                    }
+                    // The authoritative form of the arguments: the provider
+                    // sends the complete JSON here.
+                    "response.function_call_arguments.done" => {
+                        let key = responses_event_key(&parsed);
+                        let arguments = parsed
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let name = parsed.get("name").and_then(|v| v.as_str());
+                        if let Some(entry) = tool_calls_acc.get_mut(&key) {
+                            if !arguments.is_empty() {
+                                entry.arguments = arguments;
+                            }
+                            if let Some(name) = name {
+                                if !name.is_empty() {
+                                    entry.name = name.to_string();
+                                }
+                            }
+                        }
+                    }
+                    // The completed item carries the final call too.
+                    "response.output_item.done" => {
+                        if let Some(item) = parsed.get("item") {
+                            if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                                let key = responses_item_key(item);
+                                let arguments = item
+                                    .get("arguments")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let name = item.get("name").and_then(|v| v.as_str());
+                                let call_id = item.get("call_id").and_then(|v| v.as_str());
+                                if let Some(entry) = tool_calls_acc.get_mut(&key) {
+                                    if !arguments.is_empty() {
+                                        entry.arguments = arguments;
+                                    }
+                                    if let Some(name) = name {
+                                        if !name.is_empty() {
+                                            entry.name = name.to_string();
+                                        }
+                                    }
+                                    if let Some(call_id) = call_id {
+                                        if !call_id.is_empty() {
+                                            entry.call_id = call_id.to_string();
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     "response.completed" => {
@@ -668,11 +725,14 @@ impl LlmProvider for OpenAiResponsesProvider {
             let tool_calls: Vec<ToolCall> = tool_calls_acc
                 .into_iter()
                 .filter(|(_, v)| !v.name.is_empty())
-                .map(|(id, v)| {
+                .map(|(_, v)| {
                     let arguments: Value = serde_json::from_str(&v.arguments).unwrap_or(Value::Null);
-                    ToolCall { id, name: v.name, arguments }
+                    ToolCall { id: v.call_id, name: v.name, arguments }
                 })
                 .collect();
+            if !tool_calls.is_empty() {
+                stop_reason = StopReason::ToolUse;
+            }
             let final_content = if content_acc.is_empty() { None } else { Some(content_acc) };
 
             yield Ok(StreamChunk::Done {
@@ -688,8 +748,77 @@ impl LlmProvider for OpenAiResponsesProvider {
 
 #[derive(Default, Debug)]
 struct PartialResponsesToolCall {
+    /// The identifier the provider expects to be echoed in the tool result.
+    call_id: String,
     name: String,
     arguments: String,
+}
+
+/// Key that identifies a function call across the Responses stream events.
+///
+/// The item events carry `item.id`; the argument events carry `item_id`.
+/// `call_id` is a different identifier (the one echoed in tool results) and
+/// is not present on the argument events.
+fn responses_item_key(item: &Value) -> String {
+    item.get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("call_id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Key of a function call referenced by a non-item event.
+fn responses_event_key(event: &Value) -> String {
+    event
+        .get("item_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| event.get("call_id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Convert the chat history into the Responses API's item format.
+///
+/// The Responses API does not speak chat messages. An assistant turn that
+/// requested tools is echoed back as `function_call` items, and a tool
+/// result is a `function_call_output` item keyed by the call id. Sending
+/// the chat shape instead leaves the model without the tool results — it
+/// never sees what the tool returned and repeats the same call forever.
+fn responses_input(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut input: Vec<Value> = Vec::new();
+    for m in messages {
+        match m.role {
+            // The system prompt travels in `instructions`, not in `input`.
+            ChatRole::System => continue,
+            ChatRole::User | ChatRole::Assistant => {
+                if !m.content.is_empty() {
+                    input.push(json!({
+                        "role": role_str(m.role),
+                        "content": [{ "type": "input_text", "text": m.content }],
+                    }));
+                }
+                if let Some(calls) = &m.tool_calls {
+                    for call in calls {
+                        let arguments = serde_json::to_string(&call.arguments).unwrap_or_default();
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": call.id,
+                            "name": call.name,
+                            "arguments": arguments,
+                        }));
+                    }
+                }
+            }
+            ChatRole::Tool => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "output": m.content,
+                }));
+            }
+        }
+    }
+    input
 }
 
 fn role_str(r: ChatRole) -> &'static str {
@@ -800,11 +929,7 @@ impl AnthropicProvider {
             name: "anthropic".into(),
             default_model: "claude-sonnet-5-5".into(),
             default_base_url: base_url.into(),
-            http: Client::builder()
-                .user_agent(USER_AGENT)
-                .timeout(std::time::Duration::from_secs(120))
-                .build()
-                .expect("reqwest client"),
+            http: build_http_client(),
         }
     }
 }
@@ -1164,7 +1289,9 @@ struct AnthropicResponse {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AnthropicContent {
-    Text { text: String },
+    Text {
+        text: String,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -1216,5 +1343,75 @@ fn anthropic_to_response(r: AnthropicResponse) -> CompletionResponse {
         prompt_tokens: r.usage.input_tokens,
         completion_tokens: r.usage.output_tokens,
         stop_reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::ToolCall;
+
+    /// The Responses API needs the tool results as `function_call_output`
+    /// items. Sending them as chat messages left the model blind to what
+    /// the tools returned, so it repeated the same call forever.
+    #[test]
+    fn responses_input_converts_tool_results_to_function_call_output_items() {
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: "you are a builder".into(),
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "write hello.txt".into(),
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "writing it".into(),
+                tool_call_id: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_abc".into(),
+                    name: "write_file".into(),
+                    arguments: json!({ "path": "hello.txt" }),
+                }]),
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: "created".into(),
+                tool_call_id: Some("call_abc".into()),
+                tool_calls: None,
+            },
+        ];
+
+        let input = responses_input(&messages);
+
+        // The system prompt is not part of `input`.
+        assert!(!input
+            .iter()
+            .any(|i| i.get("role").and_then(|v| v.as_str()) == Some("system")));
+
+        let call = input
+            .iter()
+            .find(|i| i.get("type").and_then(|v| v.as_str()) == Some("function_call"))
+            .expect("the assistant tool call is echoed back");
+        assert_eq!(call["call_id"], json!("call_abc"));
+        assert_eq!(call["name"], json!("write_file"));
+        assert_eq!(call["arguments"], json!("{\"path\":\"hello.txt\"}"));
+
+        let output = input
+            .iter()
+            .find(|i| i.get("type").and_then(|v| v.as_str()) == Some("function_call_output"))
+            .expect("the tool result is a function_call_output");
+        assert_eq!(output["call_id"], json!("call_abc"));
+        assert_eq!(output["output"], json!("created"));
+
+        // No chat-shaped tool messages survive.
+        assert!(!input
+            .iter()
+            .any(|i| i.get("role").and_then(|v| v.as_str()) == Some("tool")));
     }
 }

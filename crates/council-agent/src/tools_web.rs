@@ -168,7 +168,10 @@ impl WebSearchTool {
         query: &str,
         max: usize,
     ) -> std::result::Result<Vec<Value>, String> {
-        let url = format!("{}/v1/search", self.firecrawl_base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/search",
+            self.firecrawl_base_url.trim_end_matches('/')
+        );
         let resp = self
             .http
             .post(&url)
@@ -185,7 +188,10 @@ impl WebSearchTool {
             let text = resp.text().await.unwrap_or_default();
             return Err(format!("firecrawl {status}: {text}"));
         }
-        let body: Value = resp.json().await.map_err(|e| format!("firecrawl json: {e}"))?;
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("firecrawl json: {e}"))?;
         let items = body
             .get("data")
             .and_then(|v| v.as_array())
@@ -401,7 +407,10 @@ impl WebScrapeTool {
         api_key: &str,
         url: &str,
     ) -> std::result::Result<(Option<String>, String), String> {
-        let endpoint = format!("{}/v1/scrape", self.firecrawl_base_url.trim_end_matches('/'));
+        let endpoint = format!(
+            "{}/v1/scrape",
+            self.firecrawl_base_url.trim_end_matches('/')
+        );
         let resp = self
             .http
             .post(&endpoint)
@@ -577,7 +586,13 @@ impl Tool for WebScrapeTool {
             (markdown, false)
         };
 
-        info!(url, scraper = scraper_name, chars = total_chars, auto_ingest, "web_scrape done");
+        info!(
+            url,
+            scraper = scraper_name,
+            chars = total_chars,
+            auto_ingest,
+            "web_scrape done"
+        );
         Ok(json!({
             "url": url,
             "title": resolved_title,
@@ -652,9 +667,7 @@ impl MemoryStore {
     pub fn get(&self, agent: &str, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT value FROM memory WHERE agent=?1 AND key=?2")?;
-        let v: Option<String> = stmt
-            .query_row(params![agent, key], |r| r.get(0))
-            .ok();
+        let v: Option<String> = stmt.query_row(params![agent, key], |r| r.get(0)).ok();
         Ok(v)
     }
 
@@ -670,11 +683,12 @@ impl MemoryStore {
     pub fn list(&self, agent: &str, prefix: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().unwrap();
         let pattern = format!("{prefix}%");
-        let mut stmt = conn.prepare(
-            "SELECT key, value FROM memory WHERE agent=?1 AND key LIKE ?2 ORDER BY key",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM memory WHERE agent=?1 AND key LIKE ?2 ORDER BY key")?;
         let rows = stmt
-            .query_map(params![agent, pattern], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map(params![agent, pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -689,7 +703,9 @@ impl MemoryStore {
              ORDER BY updated_at DESC LIMIT 50",
         )?;
         let rows = stmt
-            .query_map(params![agent, pattern], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map(params![agent, pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -827,10 +843,7 @@ impl Tool for MemoryListTool {
         })
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        let prefix = args
-            .get("prefix")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let prefix = args.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
         let rows = self
             .0
             .list(&ctx.agent_name, prefix)
@@ -1012,12 +1025,14 @@ mod tests {
         let web = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/pricing"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                b"<html><head><title>Competitor Pricing</title></head>\
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(
+                    b"<html><head><title>Competitor Pricing</title></head>\
                   <body><nav>Nav</nav><h1>Tiers</h1><p>Team plan is $39/mo.</p></body></html>"
-                    .to_vec(),
-                "text/html",
-            ))
+                        .to_vec(),
+                    "text/html",
+                ),
+            )
             .mount(&web)
             .await;
 
@@ -1072,7 +1087,10 @@ mod tests {
 
         assert_eq!(out["title"], json!("Competitor Pricing"));
         assert_eq!(out["scraper"], json!("local"));
-        assert!(out["content"].as_str().unwrap().contains("Team plan is $39/mo."));
+        assert!(out["content"]
+            .as_str()
+            .unwrap()
+            .contains("Team plan is $39/mo."));
         assert_eq!(out["ingested"]["collection"], json!(expected_col));
         assert_eq!(out["ingested"]["chunk_count"], json!(1));
     }

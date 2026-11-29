@@ -72,7 +72,9 @@ impl SessionState {
                 EventKind::ToolCall { agent, tool, .. } => {
                     format!("{agent} -> {tool}()")
                 }
-                EventKind::ToolResult { agent, tool, error, .. } => {
+                EventKind::ToolResult {
+                    agent, tool, error, ..
+                } => {
                     if let Some(err) = error {
                         format!("{agent} <- {tool} (err: {err})")
                     } else {
@@ -85,8 +87,16 @@ impl SessionState {
                 EventKind::AgentStatus { agent, status } => {
                     format!("{agent} -> {status:?}")
                 }
-                EventKind::LlmCall { agent, model, prompt_tokens, completion_tokens, .. } => {
-                    format!("{agent} llm_call {model} ({prompt_tokens} in / {completion_tokens} out)")
+                EventKind::LlmCall {
+                    agent,
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    format!(
+                        "{agent} llm_call {model} ({prompt_tokens} in / {completion_tokens} out)"
+                    )
                 }
                 EventKind::System { message } => format!("system: {message}"),
                 EventKind::SessionCreated { goal } => format!("session_created: {goal}"),
@@ -129,7 +139,10 @@ impl SessionState {
                     idea,
                     ..
                 } => {
-                    format!("workflow_started: {run_id} ({template}): {}", truncate(idea, 160))
+                    format!(
+                        "workflow_started: {run_id} ({template}): {}",
+                        truncate(idea, 160)
+                    )
                 }
                 EventKind::WorkflowStageAssigned { run_id, stage, .. } => {
                     format!("workflow_stage_assigned: {run_id} -> {}", stage.as_str())
@@ -258,7 +271,9 @@ impl SessionMap {
     /// the messages; clears the slot.
     pub async fn take_pending(&self, session_id: SessionId) -> Option<Vec<ChatMessage>> {
         let mut guard = self.inner.lock().await;
-        guard.get_mut(&session_id).and_then(|s| s.pending_history.take())
+        guard
+            .get_mut(&session_id)
+            .and_then(|s| s.pending_history.take())
     }
 
     /// Snapshot the most recent session id (for the swap routine to know

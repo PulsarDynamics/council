@@ -55,7 +55,12 @@ pub fn load_config(name: &str) -> Option<ProviderConfig> {
     let base_url = std::env::var(format!("COUNCIL_PROVIDER_{}_BASE_URL", name.to_uppercase()))
         .ok()
         .or_else(|| {
-            std::env::var("OPENAI_BASE_URL").ok().filter(|_| matches!(kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses))
+            std::env::var("OPENAI_BASE_URL").ok().filter(|_| {
+                matches!(
+                    kind,
+                    ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
+                )
+            })
         })
         .unwrap_or_else(|| default_base_url(kind));
 
@@ -130,7 +135,10 @@ impl ProviderRegistry {
         let mut providers: HashMap<String, Arc<dyn LlmProvider>> = HashMap::new();
         providers.insert("openai".into(), Arc::new(OpenAiChatProvider::new()));
         providers.insert("openai-chat".into(), Arc::new(OpenAiChatProvider::new()));
-        providers.insert("openai-responses".into(), Arc::new(OpenAiResponsesProvider::new()));
+        providers.insert(
+            "openai-responses".into(),
+            Arc::new(OpenAiResponsesProvider::new()),
+        );
         providers.insert("anthropic".into(), Arc::new(AnthropicProvider::new()));
         providers.insert("claude-cli".into(), Arc::new(ClaudeCliProvider::new()));
         providers.insert("claude_cli".into(), Arc::new(ClaudeCliProvider::new()));

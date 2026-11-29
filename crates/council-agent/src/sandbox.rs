@@ -103,12 +103,7 @@ impl RuntimeSandboxOverrides {
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        })
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
 }
 
@@ -132,10 +127,7 @@ fn validate_image(image: &str) -> Result<(), SandboxError> {
             "sandbox image {trimmed:?} must not begin with '-'"
         )));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(SandboxError::InvalidConfig(format!(
             "sandbox image {trimmed:?} must not contain whitespace or control characters"
         )));
@@ -319,10 +311,7 @@ impl SandboxRunner {
                 Component::CurDir => {}
                 Component::Normal(seg) => {
                     let s = seg.to_str().ok_or_else(|| {
-                        SandboxError::InvalidConfig(format!(
-                            "non-UTF-8 cwd segment in {:?}",
-                            rel
-                        ))
+                        SandboxError::InvalidConfig(format!("non-UTF-8 cwd segment in {:?}", rel))
                     })?;
                     parts.push(s);
                 }
@@ -653,36 +642,20 @@ mod tests {
         assert!(args.contains(&"--security-opt=no-new-privileges:true".to_string()));
         assert!(args.contains(&"--read-only".to_string()));
         assert!(args.contains(&"/tmp:rw,nosuid,size=256m".to_string()));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--network", "none"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--memory", "1024m"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--memory-swap", "1024m"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--cpus", "2.00"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--pids-limit", "256"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-e", "HOME=/tmp"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-e", "CI=1"]));
+        assert!(args.windows(2).any(|w| w == ["--network", "none"]));
+        assert!(args.windows(2).any(|w| w == ["--memory", "1024m"]));
+        assert!(args.windows(2).any(|w| w == ["--memory-swap", "1024m"]));
+        assert!(args.windows(2).any(|w| w == ["--cpus", "2.00"]));
+        assert!(args.windows(2).any(|w| w == ["--pids-limit", "256"]));
+        assert!(args.windows(2).any(|w| w == ["-e", "HOME=/tmp"]));
+        assert!(args.windows(2).any(|w| w == ["-e", "CI=1"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["-v", "/tmp/ws:/workspace:rw"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["-w", "/workspace/nested/pkg"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--entrypoint", "/bin/sh"]));
+        assert!(args.windows(2).any(|w| w == ["--entrypoint", "/bin/sh"]));
         assert_eq!(
             &args[args.len() - 3..],
             &["rust:1.82-bookworm", "-c", "cargo test"]

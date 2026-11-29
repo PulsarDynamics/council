@@ -11,9 +11,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use council_core::{
-    BoardStore, ControlEnvelope, EventEnvelope, CONTROL_CHANNEL,
+    BoardStore, ControlEnvelope, Event, EventEnvelope, EventKind, WorkflowCommand,
+    WorkflowCommandEnvelope, CONTROL_CHANNEL,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
+use std::panic::AssertUnwindSafe;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -23,6 +25,7 @@ mod control;
 mod llm;
 mod sandbox;
 mod session;
+mod text;
 mod tools;
 mod tools_git;
 mod tools_kb;
@@ -63,25 +66,40 @@ pub async fn run(config_path: &Path) -> Result<()> {
         sandbox_enabled = spec.effective_sandbox().is_some(),
         "Council agent loaded"
     );
-    println!("council-agent v{} — agent: {}", env!("CARGO_PKG_VERSION"), spec.name);
+    println!(
+        "council-agent v{} — agent: {}",
+        env!("CARGO_PKG_VERSION"),
+        spec.name
+    );
     println!("  subscribes: {}", spec.subscribes.join(", "));
     println!("  publishes:  {}", spec.publishes.join(", "));
-    println!("  provider:   {} ({})", spec.model.name, spec.model.provider);
+    println!(
+        "  provider:   {} ({})",
+        spec.model.name, spec.model.provider
+    );
     println!("  sandbox:    {sandbox_summary}");
-    println!("  tools:      {}", spec.tools.allowed.iter().cloned().collect::<Vec<_>>().join(", "));
+    println!(
+        "  tools:      {}",
+        spec.tools
+            .allowed
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     println!();
     println!("(LLM loop running. Swap providers via POST /api/control/swap.)");
 
-    let redis_url = std::env::var("COUNCIL_REDIS_URL")
-        .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+    let redis_url =
+        std::env::var("COUNCIL_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
 
     let publisher: Arc<dyn Publisher> = Arc::new(RedisPublisher::new(&redis_url).await?);
     let board_store = BoardStore::connect(&redis_url).await?;
-    let pg_store = match std::env::var("COUNCIL_DATABASE_URL")
-        .ok()
-        .filter(|u| !u.trim().is_empty())
-    {
-        Some(db_url) => match council_store::PgStore::connect(&db_url).await {
+    // The agent's artifact tools need Postgres to read and write the
+    // workflow's artifacts. Falling back to the compose default keeps them
+    // working when COUNCIL_DATABASE_URL is not exported.
+    let pg_store =
+        match council_store::PgStore::connect(&council_core::config::database_url()).await {
             Ok(store) => Some(store),
             Err(e) => {
                 warn!(
@@ -90,9 +108,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
                 );
                 None
             }
-        },
-        None => None,
-    };
+        };
     let knowledge = Arc::new(council_knowledge::KnowledgeService::from_env(
         pg_store.clone(),
     ));
@@ -128,10 +144,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
 
     let on_change: Arc<dyn Fn(Vec<council_core::ProviderConfig>) + Send + Sync> =
         Arc::new(|list: Vec<council_core::ProviderConfig>| {
-            info!(
-                count = list.len(),
-                "providers reloaded (mtime)"
-            );
+            info!(count = list.len(), "providers reloaded (mtime)");
         });
     let _watcher = spawn_providers_watcher(
         council_core::default_providers_path(),
@@ -139,9 +152,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
         on_change,
     );
 
-    let loop_runner = Arc::new(AgentLoop::from_spec(spec.clone(), registry, tools).map_err(
-        |e| anyhow::anyhow!(e),
-    )?);
+    let loop_runner = Arc::new(
+        AgentLoop::from_spec(spec.clone(), registry, tools).map_err(|e| anyhow::anyhow!(e))?,
+    );
 
     // Subscribe to the agent's normal channels AND the control channel.
     // We merge them so the event loop only reads from one stream.
@@ -149,7 +162,10 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let mut controls = subscribe_control(&redis_url).await?;
 
     // Publish a "started" event so the UI shows working status.
-    publisher
+    // The orchestrator waits for this before it re-dispatches work on
+    // startup, so a failure here is not a detail: it means the
+    // orchestrator cannot tell that this agent is listening.
+    if let Err(e) = publisher
         .publish(&EventEnvelope::new(
             "broadcast",
             council_core::Event::new(
@@ -161,7 +177,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
             ),
         ))
         .await
-        .ok();
+    {
+        warn!(agent = %spec.name, error = %e, "failed to publish the started event");
+    }
 
     loop {
         tokio::select! {
@@ -297,18 +315,28 @@ fn spawn_event_handler(
         // SessionMap method so they share the same Notify.
         let cancel = sessions_for_cancel.cancel_token(session_id).await;
 
-        if let Err(e) = runner
-            .run_once_with_provider(
-                &env.event,
-                bus.as_ref(),
-                &cancel,
-                &sessions_for_cancel,
-                provider,
-                model,
-            )
-            .await
-        {
-            warn!(agent = %spec_name, error = %e, "llm loop failed");
+        // A panic must not take the stage down with it. The turn runs in
+        // its own task, so an unwind would abort that task silently: no
+        // `complete_stage`, no `idle` status, and the run would wait for
+        // a report that can never arrive. Catch it and report it.
+        let turn = AssertUnwindSafe(runner.run_once_with_provider(
+            &env.event,
+            bus.as_ref(),
+            &cancel,
+            &sessions_for_cancel,
+            provider,
+            model,
+        ));
+        match turn.catch_unwind().await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!(agent = %spec_name, error = %e, "llm loop failed");
+            }
+            Err(payload) => {
+                let message = panic_message(&payload);
+                warn!(agent = %spec_name, "llm loop panicked: {message}");
+                report_panicked_stage(&bus, &env.event, &spec_name, &message).await;
+            }
         }
 
         let _ = bus
@@ -326,11 +354,52 @@ fn spawn_event_handler(
     });
 }
 
+/// Extract a readable message from a panic payload.
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        return (*s).to_string();
+    }
+    if let Some(s) = payload.downcast_ref::<String>() {
+        return s.clone();
+    }
+    "unknown panic".to_string()
+}
+
+/// Report a panicked stage turn to the workflow engine.
+///
+/// The engine is waiting for a report for this stage. Without one the run
+/// sits `running` forever, so a panic is reported as a stage failure — the
+/// same path a provider error takes.
+async fn report_panicked_stage(
+    bus: &Arc<dyn Publisher>,
+    trigger: &Event,
+    agent: &str,
+    message: &str,
+) {
+    let EventKind::WorkflowStageAssigned { run_id, stage, .. } = &trigger.kind else {
+        // Not a stage turn — there is no stage to fail.
+        return;
+    };
+    let command = WorkflowCommandEnvelope {
+        command: WorkflowCommand::FailStage {
+            run_id: *run_id,
+            session_id: trigger.session_id,
+            stage: *stage,
+            agent: agent.to_string(),
+            error: format!("the agent panicked: {message}"),
+        },
+    };
+    if let Err(e) = bus.publish_workflow_command(&command).await {
+        warn!(agent, error = %e, "failed to report the panic to the workflow engine");
+    }
+}
+
 /// Subscribe to the control channel. Returns a stream of `ControlEnvelope`s.
 async fn subscribe_control(
     redis_url: &str,
 ) -> Result<futures::stream::BoxStream<'static, ControlEnvelope>> {
-    let client = redis::Client::open(redis_url).with_context(|| format!("redis url: {redis_url}"))?;
+    let client =
+        redis::Client::open(redis_url).with_context(|| format!("redis url: {redis_url}"))?;
     let mut pubsub = client.get_async_pubsub().await.context("redis PUBSUB")?;
     pubsub
         .subscribe(CONTROL_CHANNEL)
@@ -367,7 +436,8 @@ impl Publisher for RedisPublisher {
     async fn publish(&self, env: &EventEnvelope) -> Result<()> {
         let mut conn = self.client.get_multiplexed_async_connection().await?;
         let bytes = env.encode()?;
-        let _: i64 = redis::AsyncCommands::publish(&mut conn, council_core::EVENTS_CHANNEL, bytes).await?;
+        let _: i64 =
+            redis::AsyncCommands::publish(&mut conn, council_core::EVENTS_CHANNEL, bytes).await?;
         Ok(())
     }
 

@@ -27,9 +27,14 @@ fn resolve_run_id(args: &Value, ctx: &ToolContext) -> Result<Uuid, String> {
 }
 
 fn require_pg_store(pg: &Option<PgStore>, tool_name: &str) -> Result<PgStore, String> {
-    pg.clone().ok_or_else(|| {
-        format!("{tool_name}: postgres unavailable (set COUNCIL_DATABASE_URL)")
-    })
+    pg.clone()
+        .ok_or_else(|| format!("{tool_name}: postgres unavailable (set COUNCIL_DATABASE_URL)"))
+}
+
+/// Artifact kinds an agent may write or read, straight from the core enum so
+/// the tool schemas cannot drift from what the engine understands.
+fn artifact_kind_names() -> Vec<&'static str> {
+    ArtifactKind::ALL.iter().map(ArtifactKind::as_str).collect()
 }
 
 fn non_empty_str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -58,7 +63,8 @@ impl Tool for ArtifactWriteTool {
 
     fn description(&self) -> &str {
         "Persist a versioned Markdown/spec artifact (market_research, prd, architecture_spec, \
-         api_contract, or qa_report) to PostgreSQL and auto-index it into Qdrant."
+         api_contract, qa_report, or implementation_plan) to PostgreSQL and auto-index it \
+         into Qdrant."
     }
 
     fn schema(&self) -> Value {
@@ -67,7 +73,7 @@ impl Tool for ArtifactWriteTool {
             "properties": {
                 "kind": {
                     "type": "string",
-                    "enum": ["market_research", "prd", "architecture_spec", "api_contract", "qa_report"]
+                    "enum": artifact_kind_names()
                 },
                 "title": { "type": "string" },
                 "content_md": { "type": "string" },
@@ -85,7 +91,8 @@ impl Tool for ArtifactWriteTool {
         let kind_raw = non_empty_str_arg(&args, "kind")?;
         let kind = ArtifactKind::parse(kind_raw).ok_or_else(|| {
             format!(
-                "invalid kind {kind_raw:?}; expected market_research|prd|architecture_spec|api_contract|qa_report"
+                "invalid kind {kind_raw:?}; expected {}",
+                artifact_kind_names().join("|")
             )
         })?;
         let title = non_empty_str_arg(&args, "title")?.to_string();
@@ -217,7 +224,7 @@ impl Tool for ArtifactReadTool {
                 "artifact_id": { "type": "string", "description": "Optional explicit artifact UUID." },
                 "kind": {
                     "type": "string",
-                    "enum": ["market_research", "prd", "architecture_spec", "api_contract", "qa_report"]
+                    "enum": artifact_kind_names()
                 },
                 "version": { "type": "integer", "description": "Optional specific version; defaults to latest." },
                 "run_id": { "type": "string", "description": "Optional workflow run UUID (defaults to active ToolContext run_id)." }
@@ -228,30 +235,30 @@ impl Tool for ArtifactReadTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let pg = require_pg_store(&self.pg_store, "artifact_read")?;
 
-        let artifact: Option<ArtifactRecord> =
-            if let Some(raw_id) = args.get("artifact_id").and_then(|v| v.as_str()) {
-                let id = Uuid::parse_str(raw_id.trim())
-                    .map_err(|e| format!("invalid 'artifact_id': {e}"))?;
-                pg.get_artifact(id)
+        let artifact: Option<ArtifactRecord> = if let Some(raw_id) =
+            args.get("artifact_id").and_then(|v| v.as_str())
+        {
+            let id = Uuid::parse_str(raw_id.trim())
+                .map_err(|e| format!("invalid 'artifact_id': {e}"))?;
+            pg.get_artifact(id)
+                .await
+                .map_err(|e| format!("artifact_read: {e}"))?
+        } else {
+            let run_id = resolve_run_id(&args, ctx)?;
+            let kind_raw = non_empty_str_arg(&args, "kind")?;
+            let kind = ArtifactKind::parse(kind_raw)
+                .ok_or_else(|| format!("invalid kind {kind_raw:?}"))?;
+            if let Some(ver) = args.get("version").and_then(|v| v.as_i64()) {
+                let ver_i32 = i32::try_from(ver).map_err(|_| format!("invalid version {ver}"))?;
+                pg.get_artifact_by_version(run_id, kind.as_str(), ver_i32)
                     .await
                     .map_err(|e| format!("artifact_read: {e}"))?
             } else {
-                let run_id = resolve_run_id(&args, ctx)?;
-                let kind_raw = non_empty_str_arg(&args, "kind")?;
-                let kind = ArtifactKind::parse(kind_raw)
-                    .ok_or_else(|| format!("invalid kind {kind_raw:?}"))?;
-                if let Some(ver) = args.get("version").and_then(|v| v.as_i64()) {
-                    let ver_i32 = i32::try_from(ver)
-                        .map_err(|_| format!("invalid version {ver}"))?;
-                    pg.get_artifact_by_version(run_id, kind.as_str(), ver_i32)
-                        .await
-                        .map_err(|e| format!("artifact_read: {e}"))?
-                } else {
-                    pg.get_latest_artifact(run_id, kind.as_str())
-                        .await
-                        .map_err(|e| format!("artifact_read: {e}"))?
-                }
-            };
+                pg.get_latest_artifact(run_id, kind.as_str())
+                    .await
+                    .map_err(|e| format!("artifact_read: {e}"))?
+            }
+        };
 
         let record = artifact.ok_or_else(|| "artifact not found".to_string())?;
         Ok(json!({
@@ -283,7 +290,9 @@ impl Tool for CompleteStageTool {
 
     fn description(&self) -> &str {
         "Report stage completion or unrecoverable failure to the workflow engine so the run \
-         checkpoints state and advances (or pauses/escalates)."
+         checkpoints state and advances (or pauses/escalates). The qa_runner stage reports its \
+         verdict in `output` (passed, outcome, error_trace, missing_tests) and is never failed \
+         with status='failed': a QA failure is a result, not an error."
     }
 
     fn schema(&self) -> Value {
@@ -477,10 +486,7 @@ mod tests {
         };
 
         let standalone = tool
-            .execute(
-                json!({ "question": "Which port?" }),
-                &ctx_with(None, None),
-            )
+            .execute(json!({ "question": "Which port?" }), &ctx_with(None, None))
             .await
             .unwrap();
         assert_eq!(standalone["waiting_for_human"], false);

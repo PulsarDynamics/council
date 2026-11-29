@@ -135,7 +135,9 @@ impl Tool for ReadFileTool {
             .ok_or_else(|| "missing 'path'".to_string())?;
         let resolved = resolve_workspace_path(path, ctx)?;
         match tokio::fs::read_to_string(&resolved).await {
-            Ok(content) => Ok(json!({ "path": path, "content": content, "lines": content.lines().count() })),
+            Ok(content) => {
+                Ok(json!({ "path": path, "content": content, "lines": content.lines().count() }))
+            }
             Err(e) => Err(format!("read_file({path}): {e}")),
         }
     }
@@ -176,7 +178,9 @@ impl Tool for WriteFileTool {
             .ok_or_else(|| "missing 'content'".to_string())?;
         let p = resolve_workspace_path(path, ctx)?;
         if let Some(parent) = p.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| format!("mkdir: {e}"))?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("mkdir: {e}"))?;
         }
         let prev = tokio::fs::read_to_string(&p).await.ok();
         tokio::fs::write(&p, content)
@@ -200,7 +204,11 @@ impl Tool for WriteFileTool {
         );
         let _ = self.publisher.publish(&env).await;
         info!(agent = %ctx.agent_name, path, "write_file");
-        let kind = if prev.is_none() { "created" } else { "modified" };
+        let kind = if prev.is_none() {
+            "created"
+        } else {
+            "modified"
+        };
         Ok(json!({ "path": path, "kind": kind, "bytes": content.len() }))
     }
 }
@@ -414,8 +422,7 @@ impl Tool for RunCommandTool {
                     None => match &host_workdir {
                         Some(dir) => std::fs::canonicalize(dir)
                             .map_err(|e| format!("cwd {}: {e}", dir.display()))?,
-                        None => std::env::current_dir()
-                            .map_err(|e| format!("current_dir: {e}"))?,
+                        None => std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?,
                     },
                 };
                 SandboxRunner::new(cfg.clone())
@@ -651,16 +658,12 @@ fn shell_escape(s: &str) -> String {
 /// JSON-encodes it, and publishes on the commands channel. Returns the
 /// envelope id (== command kind for debugging) so the tool can surface
 /// it in its result.
-async fn submit_command(
-    publisher: &dyn Publisher,
-    command: TaskCommand,
-) -> Result<(), String> {
+async fn submit_command(publisher: &dyn Publisher, command: TaskCommand) -> Result<(), String> {
     let env = TaskCommandEnvelope { command };
     let bytes = env
         .encode()
         .map_err(|e| format!("encode TaskCommandEnvelope: {e}"))?;
-    let client = redis::Client::open(redis_url_from_env())
-        .map_err(|e| format!("redis: {e}"))?;
+    let client = redis::Client::open(redis_url_from_env()).map_err(|e| format!("redis: {e}"))?;
     let mut conn = client
         .get_multiplexed_async_connection()
         .await
@@ -1105,15 +1108,21 @@ pub fn builtin_tools(
 
     vec![
         Arc::new(ReadFileTool),
-        Arc::new(WriteFileTool { publisher: publisher.clone() }),
-        Arc::new(EditFileTool { publisher: publisher.clone() }),
+        Arc::new(WriteFileTool {
+            publisher: publisher.clone(),
+        }),
+        Arc::new(EditFileTool {
+            publisher: publisher.clone(),
+        }),
         Arc::new(ListDirTool),
         Arc::new(RunCommandTool::new(sandbox)),
         Arc::new(DelegateToTool {
             publisher: publisher.clone(),
             target_channel: "goal".into(),
         }),
-        Arc::new(AskUserTool { publisher: publisher.clone() }),
+        Arc::new(AskUserTool {
+            publisher: publisher.clone(),
+        }),
         Arc::new(SearchCodeTool),
         Arc::new(WebSearchTool::new()),
         Arc::new(WebScrapeTool::new(knowledge.clone())),
@@ -1128,19 +1137,41 @@ pub fn builtin_tools(
         Arc::new(GitCommitTool),
         Arc::new(GitMergeTool),
         // task board — six writers + two readers
-        Arc::new(CreateTaskTool { publisher: publisher.clone() }),
-        Arc::new(ClaimTaskTool { publisher: publisher.clone() }),
-        Arc::new(UpdateTaskTool { publisher: publisher.clone() }),
-        Arc::new(CompleteTaskTool { publisher: publisher.clone() }),
-        Arc::new(FailTaskTool { publisher: publisher.clone() }),
-        Arc::new(CancelTaskTool { publisher: publisher.clone() }),
-        Arc::new(ListTasksTool { store: store.clone() }),
+        Arc::new(CreateTaskTool {
+            publisher: publisher.clone(),
+        }),
+        Arc::new(ClaimTaskTool {
+            publisher: publisher.clone(),
+        }),
+        Arc::new(UpdateTaskTool {
+            publisher: publisher.clone(),
+        }),
+        Arc::new(CompleteTaskTool {
+            publisher: publisher.clone(),
+        }),
+        Arc::new(FailTaskTool {
+            publisher: publisher.clone(),
+        }),
+        Arc::new(CancelTaskTool {
+            publisher: publisher.clone(),
+        }),
+        Arc::new(ListTasksTool {
+            store: store.clone(),
+        }),
         Arc::new(GetTaskTool { store }),
         // shared vector knowledge base
-        Arc::new(KbIngestTool { service: knowledge.clone() }),
-        Arc::new(KbSearchTool { service: knowledge.clone() }),
-        Arc::new(KbGetDocumentTool { service: knowledge.clone() }),
-        Arc::new(KbListSourcesTool { service: knowledge.clone() }),
+        Arc::new(KbIngestTool {
+            service: knowledge.clone(),
+        }),
+        Arc::new(KbSearchTool {
+            service: knowledge.clone(),
+        }),
+        Arc::new(KbGetDocumentTool {
+            service: knowledge.clone(),
+        }),
+        Arc::new(KbListSourcesTool {
+            service: knowledge.clone(),
+        }),
         // durable workflow & artifact tools
         Arc::new(ArtifactWriteTool {
             pg_store: pg_store.clone(),
@@ -1193,8 +1224,14 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Build a filtered list of tools, keeping only those in `allowed`.
-pub fn filter_tools(tools: Vec<Arc<dyn Tool>>, allowed: &std::collections::BTreeSet<String>) -> Vec<Arc<dyn Tool>> {
-    tools.into_iter().filter(|t| allowed.contains(t.name())).collect()
+pub fn filter_tools(
+    tools: Vec<Arc<dyn Tool>>,
+    allowed: &std::collections::BTreeSet<String>,
+) -> Vec<Arc<dyn Tool>> {
+    tools
+        .into_iter()
+        .filter(|t| allowed.contains(t.name()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1313,10 +1350,7 @@ mod tests {
         assert!(err_rel.contains("escapes workspace_root"), "got: {err_rel}");
 
         let err_abs = writer
-            .execute(
-                json!({ "path": "/etc/passwd", "content": "nope" }),
-                &ctx,
-            )
+            .execute(json!({ "path": "/etc/passwd", "content": "nope" }), &ctx)
             .await
             .expect_err("absolute outside path must be rejected");
         assert!(err_abs.contains("escapes workspace_root"), "got: {err_abs}");
@@ -1425,6 +1459,9 @@ mod tests {
             .execute(json!({ "command": "pwd", "cwd": "../outside" }), &ctx)
             .await
             .expect_err("escaping cwd must still be rejected before container launch");
-        assert!(escape_err.contains("escapes workspace_root"), "got: {escape_err}");
+        assert!(
+            escape_err.contains("escapes workspace_root"),
+            "got: {escape_err}"
+        );
     }
 }

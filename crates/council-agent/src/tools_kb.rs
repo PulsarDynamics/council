@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use council_core::{Tool, ToolContext, ToolOutput};
-use council_knowledge::{
-    IngestRequest, KnowledgeService, SearchFilter, SourceType,
-};
+use council_knowledge::{IngestRequest, KnowledgeService, SearchFilter, SourceType};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -36,9 +34,9 @@ fn parse_optional_source_type(args: &Value) -> Result<Option<SourceType>, String
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    SourceType::parse(raw)
-        .map(Some)
-        .ok_or_else(|| format!("invalid source_type {raw:?}; expected web|pdf|markdown|code|artifact"))
+    SourceType::parse(raw).map(Some).ok_or_else(|| {
+        format!("invalid source_type {raw:?}; expected web|pdf|markdown|code|artifact")
+    })
 }
 
 // ---------------- kb_ingest ----------------
@@ -239,10 +237,7 @@ impl Tool for KbGetDocumentTool {
             .get("chunk_start")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
-        let chunk_end = args
-            .get("chunk_end")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(50) as u32;
+        let chunk_end = args.get("chunk_end").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
 
         let chunks = self
             .service
@@ -331,7 +326,10 @@ mod tests {
         let pid = Uuid::new_v4();
         let ctx_proj = test_ctx(Some(pid));
         assert_eq!(
-            resolve_collection(&json!({ "collection": "explicit_col", "scope": "global" }), &ctx_proj),
+            resolve_collection(
+                &json!({ "collection": "explicit_col", "scope": "global" }),
+                &ctx_proj
+            ),
             "explicit_col"
         );
         assert_eq!(
@@ -424,7 +422,9 @@ mod tests {
             None,
         ));
 
-        let ingest = KbIngestTool { service: service.clone() };
+        let ingest = KbIngestTool {
+            service: service.clone(),
+        };
         let ingest_out = ingest
             .execute(
                 json!({
